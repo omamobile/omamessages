@@ -1166,7 +1166,7 @@ dependencies = [
 [[package]]
 name = "omatel-api"
 version = "0.2.1"
-source = "git+https://github.com/derekross/omatel?tag=v0.2.1#4537d9114df519986e872bd1210ab53b313d15dd"
+source = "git+https://github.com/omamobile/omatel?tag=v0.2.1#4537d9114df519986e872bd1210ab53b313d15dd"
 dependencies = [
  "serde",
  "toml 0.9.12+spec-1.1.0",
@@ -1177,7 +1177,7 @@ dependencies = [
 [[package]]
 name = "omatel-contacts"
 version = "0.2.1"
-source = "git+https://github.com/derekross/omatel?tag=v0.2.1#4537d9114df519986e872bd1210ab53b313d15dd"
+source = "git+https://github.com/omamobile/omatel?tag=v0.2.1#4537d9114df519986e872bd1210ab53b313d15dd"
 dependencies = [
  "phonenumber",
  "thiserror",
@@ -1187,7 +1187,7 @@ dependencies = [
 [[package]]
 name = "omatel-mock"
 version = "0.2.1"
-source = "git+https://github.com/derekross/omatel?tag=v0.2.1#4537d9114df519986e872bd1210ab53b313d15dd"
+source = "git+https://github.com/omamobile/omatel?tag=v0.2.1#4537d9114df519986e872bd1210ab53b313d15dd"
 dependencies = [
  "anyhow",
  "clap",
@@ -1204,7 +1204,7 @@ dependencies = [
 [[package]]
 name = "omatel-store"
 version = "0.2.1"
-source = "git+https://github.com/derekross/omatel?tag=v0.2.1#4537d9114df519986e872bd1210ab53b313d15dd"
+source = "git+https://github.com/omamobile/omatel?tag=v0.2.1#4537d9114df519986e872bd1210ab53b313d15dd"
 dependencies = [
  "omatel-contacts",
  "rusqlite",
@@ -1217,7 +1217,7 @@ dependencies = [
 [[package]]
 name = "omatel-theme"
 version = "0.2.1"
-source = "git+https://github.com/derekross/omatel?tag=v0.2.1#4537d9114df519986e872bd1210ab53b313d15dd"
+source = "git+https://github.com/omamobile/omatel?tag=v0.2.1#4537d9114df519986e872bd1210ab53b313d15dd"
 dependencies = [
  "gtk4",
  "libadwaita",

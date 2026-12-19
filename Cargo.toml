@@ -5,7 +5,7 @@ version = "0.2.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 rust-version = "1.87"
-repository = "https://github.com/derekross/omamessages"
+repository = "https://github.com/omamobile/omamessages"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -16,10 +16,10 @@ undocumented_unsafe_blocks = "warn"
 # omatel's shared crates, pinned to a release tag: an API change there
 # needs a new omatel tag and a bump here (and in Cargo.lock).
 [dependencies]
-omatel-api = { git = "https://github.com/derekross/omatel", tag = "v0.2.1" }
-omatel-store = { git = "https://github.com/derekross/omatel", tag = "v0.2.1" }
-omatel-contacts = { git = "https://github.com/derekross/omatel", tag = "v0.2.1" }
-omatel-theme = { git = "https://github.com/derekross/omatel", tag = "v0.2.1" }
+omatel-api = { git = "https://github.com/omamobile/omatel", tag = "v0.2.1" }
+omatel-store = { git = "https://github.com/omamobile/omatel", tag = "v0.2.1" }
+omatel-contacts = { git = "https://github.com/omamobile/omatel", tag = "v0.2.1" }
+omatel-theme = { git = "https://github.com/omamobile/omatel", tag = "v0.2.1" }
 gtk4 = { version = "0.11", features = ["v4_14"] }
 libadwaita = { version = "0.9", features = ["v1_5"] }
 zbus = "5"
@@ -34,8 +34,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 
 # Fictional demo data for the screenshots (examples/demo-data.rs).
 [dev-dependencies]
-omatel-mock = { git = "https://github.com/derekross/omatel", tag = "v0.2.1" }
-omatel-store = { git = "https://github.com/derekross/omatel", tag = "v0.2.1" }
+omatel-mock = { git = "https://github.com/omamobile/omatel", tag = "v0.2.1" }
+omatel-store = { git = "https://github.com/omamobile/omatel", tag = "v0.2.1" }
 anyhow = "1"
 
 [profile.release]

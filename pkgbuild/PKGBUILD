@@ -7,7 +7,7 @@ pkgver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$startdir/../Cargo.toml" | head -1
 pkgrel=1
 pkgdesc="Messages: SMS conversations with search, drafts, delivery reports and blocking"
 arch=('aarch64' 'x86_64')
-url="https://github.com/derekross/omamessages"
+url="https://github.com/omamobile/omamessages"
 license=('GPL-3.0-or-later' 'MIT')
 depends=('omatel-agent>=0.2.1' 'gcc-libs' 'glib2' 'glibc' 'gtk4>=4.14' 'libadwaita>=1.5' 'sqlite' 'hicolor-icon-theme')
 makedepends=('cargo' 'pkgconf')

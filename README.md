@@ -6,7 +6,7 @@ behaves like AOSP's Messaging app; none of AOSP's code is used.
 
 Messages talks to the modem through **omatel-agent**, the background service
 it shares with Phone, from the
-[omatel](https://github.com/derekross/omatel) repository. The agent keeps
+[omatel](https://github.com/omamobile/omatel) repository. The agent keeps
 running when the app is closed: it stores every incoming SMS, notifies you with an inline reply, and sends messages.
 Messages reads the same stores and address book as the agent, and uses
 omatel's shared crates, pinned to an omatel release tag.

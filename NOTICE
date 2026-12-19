@@ -1,14 +1,14 @@
 omamessages is released under the GNU General Public License, version 3 or (at
 your option) any later version; see LICENSE.
 
-omamessages began in the omatel repository (https://github.com/derekross/omatel)
+omamessages began in the omatel repository (https://github.com/omamobile/omatel)
 and was moved here with its history. It uses omatel's crates
 (GPL-3.0-or-later) as dependencies. One of them, omatel-theme, contains
 theme support adapted from gliff (https://github.com/omacom/gliff),
 Copyright (c) 2026 Kevin McConnell, under the MIT license; that crate's
 source carries the license notice, and omatel's NOTICE has its full text.
 
-Parts are taken from omacam (https://github.com/derekross/omacam, the same
+Parts are taken from omacam (https://github.com/omamobile/omacam, the same
 author, GPL-3.0-or-later): the journal logging set-up, the window
 screenshots for tests, and bin/cross.
 
