@@ -7,6 +7,8 @@
 
 mod app;
 mod format;
+mod mmsconfig;
+mod pictures;
 mod script;
 mod segments;
 mod uri;

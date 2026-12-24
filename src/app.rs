@@ -2,28 +2,32 @@
 //! The window: the conversation list, threads, compose, archived and
 //! blocked pages, settings, and the script runner for screenshots.
 //!
-//! Data comes from the message store the agent writes; sending, retrying
-//! and marking read go through the agent's `org.omamobile.Messages1`. With
-//! the agent away, everything but sending still works.
+//! Data comes from the message store the agent writes (attachments are
+//! files in its data directory, listed in the store's `parts`); sending,
+//! retrying and marking read go through the agent's
+//! `org.omamobile.Messages1`, which picks SMS or MMS. With the agent away,
+//! everything but sending still works.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use clap::Parser;
 use futures_util::StreamExt;
-use gtk::{gio, glib, pango};
+use gtk::{gdk, gio, glib, pango};
 use gtk4 as gtk;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use omatel_api::settings::Settings;
 use omatel_api::Messages1Proxy;
 use omatel_contacts::{number, AddressBook};
-use omatel_store::{BlockList, Conversation, Direction, Message, MessageState, MessageStore};
+use omatel_store::{BlockList, Conversation, Direction, Message, MessageState, MessageStore, Part};
 
 use crate::format;
+use crate::mmsconfig;
+use crate::pictures;
 use crate::script::{self, Step};
 use crate::segments;
 use crate::uri;
@@ -76,7 +80,28 @@ const EXTRA_CSS: &str = "
 }
 .send-button { min-width: 48px; min-height: 48px; }
 .fab { box-shadow: 0 2px 6px alpha(black, 0.3); }
+.bubble-picture { border-radius: 14px; }
+.bubble-file { border-radius: 14px; padding: 8px 12px; }
+.bubble-sender { font-size: 12px; opacity: 0.75; margin: 4px 10px 0 10px; }
+.attachment-strip { padding: 6px 10px 0 10px; }
+.attachment-thumb { border-radius: 10px; }
+.attachment-file { border-radius: 10px; padding: 6px 10px;
+  background-color: alpha(var(--window-fg-color), 0.08); }
+.recipient-chips { padding: 0 12px 6px 12px; }
 ";
+
+/// Pictures in bubbles are drawn from a copy at most this many pixels on
+/// a side, so a camera-sized photo doesn't sit in memory at full size.
+const PICTURE_PX: i32 = 720;
+/// How many decoded pictures are kept between refreshes of a thread.
+const TEXTURES_KEPT: usize = 64;
+
+/// A file picked for the next message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Attachment {
+    path: PathBuf,
+    mime: String,
+}
 
 pub fn run() -> glib::ExitCode {
     let app = adw::Application::builder()
@@ -132,6 +157,17 @@ struct Thread {
     anchor: Cell<Option<f64>>,
     saved_draft: RefCell<String>,
     actions: gio::SimpleActionGroup,
+    /// Several members: everything goes as MMS.
+    group: bool,
+    attachments: RefCell<Vec<Attachment>>,
+    strip: gtk::Box,
+    strip_scroll: gtk::ScrolledWindow,
+    attach: gtk::Button,
+    /// Says why a group can't be written to on a phone with no MMS.
+    no_mms: gtk::Label,
+    /// Says that a group's replies come here too, while this phone's
+    /// number isn't known.
+    no_number: gtk::Label,
 }
 
 struct Compose {
@@ -141,6 +177,10 @@ struct Compose {
     /// Numbers behind the suggestion rows, in order.
     numbers: RefCell<Vec<String>>,
     body: RefCell<Option<String>>,
+    /// Recipients picked for a group message, as given.
+    chosen: RefCell<Vec<String>>,
+    chips: gtk::FlowBox,
+    start: gtk::Button,
 }
 
 pub struct Ui {
@@ -158,7 +198,20 @@ pub struct Ui {
     contacts_pending: RefCell<Option<glib::SourceId>>,
     region: RefCell<String>,
     proxy: RefCell<Option<Messages1Proxy<'static>>>,
+    /// The session bus, once connected (mmsd-tng's settings use it).
+    conn: RefCell<Option<zbus::Connection>>,
+    /// Decoded pictures by file, so a refresh doesn't decode them again;
+    /// `None` for one that couldn't be.
+    textures: RefCell<HashMap<PathBuf, Option<gdk::Texture>>>,
+    /// Holds one token: whoever takes it out decodes, and puts it back. So
+    /// a thread full of pictures decodes one at a time.
+    decoder: (async_channel::Sender<()>, async_channel::Receiver<()>),
+    /// Pictures from people who aren't contacts, shown after a tap.
+    revealed: RefCell<HashSet<PathBuf>>,
     service: Cell<bool>,
+    /// The phone has an MMS service (the agent's MmsAvailable): pictures,
+    /// groups and the MMS settings are offered only then.
+    mms: Cell<bool>,
     main_list: Rc<ConversationList>,
     archived: RefCell<Option<Rc<ConversationList>>>,
     search: gtk::SearchEntry,
@@ -253,7 +306,16 @@ impl Ui {
             contacts_pending: RefCell::new(None),
             region: RefCell::new(region),
             proxy: RefCell::new(None),
+            conn: RefCell::new(None),
+            textures: RefCell::new(HashMap::new()),
+            decoder: {
+                let (put_back, take) = async_channel::bounded(1);
+                let _ = put_back.try_send(());
+                (put_back, take)
+            },
+            revealed: RefCell::new(HashSet::new()),
             service: Cell::new(false),
+            mms: Cell::new(false),
             main_list,
             archived: RefCell::new(None),
             search,
@@ -302,27 +364,21 @@ impl Ui {
         } else if let Some(target) = cli.target.as_deref() {
             let (to, body) = if uri::is_sms_uri(target) {
                 let u = uri::parse(target).unwrap_or_default();
-                if u.recipients.len() > 1 {
-                    self.toast(
-                        "Group messages arrive with MMS support; writing to the first number",
-                    );
-                }
-                (u.recipients.into_iter().next(), u.body)
+                (u.recipients, u.body)
             } else {
-                (Some(target.to_string()), None)
+                (vec![target.to_string()], None)
             };
-            match to {
-                Some(n) if !n.trim().is_empty() => {
-                    self.open_number(&n);
-                    if let (Some(b), Some(t)) = (body, self.thread.borrow().as_ref()) {
-                        t.buffer.set_text(&b);
-                    }
+            let to: Vec<String> = to.into_iter().filter(|n| !n.trim().is_empty()).collect();
+            if to.is_empty() {
+                self.open_compose();
+                if let Some(c) = self.compose.borrow().as_ref() {
+                    *c.body.borrow_mut() = body;
                 }
-                _ => {
-                    self.open_compose();
-                    if let Some(c) = self.compose.borrow().as_ref() {
-                        *c.body.borrow_mut() = body;
-                    }
+            } else {
+                // Several recipients make a group conversation (MMS).
+                self.open_numbers(&to);
+                if let (Some(b), Some(t)) = (body, self.thread.borrow().as_ref()) {
+                    t.buffer.set_text(&b);
                 }
             }
         } else if cli.compose {
@@ -338,8 +394,14 @@ impl Ui {
 
     // ---- shared bits -------------------------------------------------------
 
+    /// Over the settings while they're open: that dialog covers the
+    /// window's own toasts.
     fn toast(&self, text: &str) {
-        self.toasts.add_toast(adw::Toast::new(text));
+        let toast = adw::Toast::new(text);
+        match &*self.settings.borrow() {
+            Some(dialog) => dialog.add_toast(toast),
+            None => self.toasts.add_toast(toast),
+        }
     }
 
     fn banner(&self) -> adw::Banner {
@@ -360,6 +422,54 @@ impl Ui {
         if let Some(t) = self.thread.borrow().as_ref() {
             self.update_send(t);
         }
+    }
+
+    /// Follow the agent's MmsAvailable: an older agent, or a phone with no
+    /// MMS service, gets no attach button, no group building and no MMS
+    /// settings.
+    fn set_mms(self: &Rc<Self>, available: bool) {
+        if self.mms.replace(available) != available {
+            tracing::info!(available, "MMS service");
+        }
+        let thread = self.thread.borrow().clone();
+        if let Some(t) = thread {
+            self.apply_mms(&t);
+        }
+        if self.compose.borrow().is_some() {
+            self.refresh_suggestions();
+        }
+    }
+
+    fn apply_mms(&self, t: &Thread) {
+        let mms = self.mms.get();
+        t.attach.set_visible(mms);
+        if !mms && !t.attachments.borrow().is_empty() {
+            t.attachments.borrow_mut().clear();
+            t.strip_scroll.set_visible(false);
+        }
+        // A group's messages can only go as MMS.
+        t.no_mms.set_visible(t.group && !mms);
+        t.view.set_sensitive(!t.group || mms);
+        self.check_own_number(t);
+        self.update_send(t);
+    }
+
+    /// Without this phone's number mmsd-tng can't leave it out of a group's
+    /// members, so replies come here too: say so in the group.
+    fn check_own_number(&self, t: &Thread) {
+        if !t.group || !self.mms.get() {
+            t.no_number.set_visible(false);
+            return;
+        }
+        let conn = self.conn.borrow().clone();
+        let hint = t.no_number.downgrade();
+        glib::MainContext::default().spawn_local(async move {
+            // While mmsd-tng doesn't run, the SIM may still give a number.
+            let (settings, running) = mmsconfig::load(conn.as_ref()).await;
+            if let Some(hint) = hint.upgrade() {
+                hint.set_visible(running && settings.number.is_empty());
+            }
+        });
     }
 
     fn region(&self) -> String {
@@ -488,21 +598,46 @@ impl Ui {
             .await?;
         let mut owners = proxy.inner().receive_owner_changed().await?;
         let mut changes = proxy.receive_messages_changed().await?;
+        let props = zbus::fdo::PropertiesProxy::builder(&conn)
+            .destination(omatel_api::MESSAGES_NAME)?
+            .path(omatel_api::MESSAGES_PATH)?
+            .build()
+            .await?;
+        let mut prop_changes = props.receive_properties_changed().await?;
         let up = activate_service(&conn).await;
+        // An agent older than 0.3 has no MmsAvailable: no MMS then.
+        let mms = up && proxy.mms_available().await.unwrap_or(false);
         {
             let Some(ui) = weak.upgrade() else {
                 return Ok(());
             };
-            *ui.proxy.borrow_mut() = Some(proxy);
+            *ui.proxy.borrow_mut() = Some(proxy.clone());
+            *ui.conn.borrow_mut() = Some(conn.clone());
             ui.set_service(up);
+            ui.set_mms(mms);
         }
         let weak2 = weak.clone();
+        let proxy2 = proxy.clone();
         glib::MainContext::default().spawn_local(async move {
             while let Some(owner) = owners.next().await {
                 let Some(ui) = weak2.upgrade() else { break };
                 ui.set_service(owner.is_some());
+                let mms = owner.is_some() && proxy2.mms_available().await.unwrap_or(false);
+                ui.set_mms(mms);
                 if owner.is_some() {
                     ui.refresh_all();
+                }
+            }
+        });
+        let weak3 = weak.clone();
+        glib::MainContext::default().spawn_local(async move {
+            while let Some(signal) = prop_changes.next().await {
+                let Some(ui) = weak3.upgrade() else { break };
+                let Ok(args) = signal.args() else { continue };
+                if let Some(v) = args.changed_properties().get("MmsAvailable") {
+                    if let Ok(available) = bool::try_from(v) {
+                        ui.set_mms(available);
+                    }
                 }
             }
         });
@@ -729,7 +864,8 @@ impl Ui {
         };
         top.append(&label(&time, &["row-meta"]));
         let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let (prefix, snip) = format::snippet(c.last.as_ref(), &c.draft, 90);
+        let last = c.last.clone().map(|m| self.with_stand_in(m));
+        let (prefix, snip) = format::snippet(last.as_ref(), &c.draft, 90);
         if !prefix.is_empty() {
             let p = gtk::Label::new(Some(prefix));
             p.add_css_class(match prefix {
@@ -1007,6 +1143,33 @@ impl Ui {
         self.open_thread(id);
     }
 
+    /// Open (or start) the conversation with these numbers: one is a
+    /// one-to-one thread, more a group.
+    fn open_numbers(self: &Rc<Self>, raws: &[String]) {
+        if raws.len() == 1 {
+            return self.open_number(&raws[0]);
+        }
+        if !self.mms.get() {
+            // Without MMS there are no group messages: the first number.
+            self.toast("This phone can't send group messages");
+            return self.open_number(&raws[0]);
+        }
+        let region = self.region();
+        let members: Vec<(String, String)> = raws
+            .iter()
+            .map(|r| (number::normalize(r, &region), r.trim().to_string()))
+            .filter(|(n, _)| !n.is_empty())
+            .collect();
+        if members.is_empty() {
+            self.toast("Those aren't numbers messages can go to");
+            return;
+        }
+        match self.store.conversation_for_members(&members) {
+            Ok(id) => self.open_thread(id),
+            Err(e) => tracing::warn!(error = %e, "creating a conversation failed"),
+        }
+    }
+
     fn open_thread(self: &Rc<Self>, id: i64) {
         let Ok(Some(c)) = self.store.conversation(id) else {
             return;
@@ -1025,21 +1188,25 @@ impl Ui {
     fn build_thread(self: &Rc<Self>, c: &Conversation) -> Rc<Thread> {
         let name = self.conversation_name(c);
         let number = Self::primary_number(c);
+        let group = c.numbers.len() > 1;
         let shown_number = number::display(&number, &self.region());
-        let title = adw::WindowTitle::new(
-            &name,
-            if name == shown_number {
-                ""
-            } else {
-                &shown_number
-            },
-        );
+        let subtitle = if group {
+            format!("{} people", c.numbers.len())
+        } else if name == shown_number {
+            String::new()
+        } else {
+            shown_number
+        };
+        let title = adw::WindowTitle::new(&name, &subtitle);
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&title));
         let menu = gio::Menu::new();
-        menu.append(Some("Call"), Some("thread.call"));
-        if self.book.borrow().lookup(&number).is_none() {
-            menu.append(Some("Add to contacts"), Some("thread.add-contact"));
+        // A group has no one number to call or to save.
+        if !group {
+            menu.append(Some("Call"), Some("thread.call"));
+            if self.book.borrow().lookup(&number).is_none() {
+                menu.append(Some("Add to contacts"), Some("thread.add-contact"));
+            }
         }
         let flags = gio::Menu::new();
         flags.append(Some("Pinned"), Some("thread.pin"));
@@ -1060,7 +1227,9 @@ impl Ui {
                 .tooltip_text("Conversation")
                 .build(),
         );
-        header.pack_end(&call);
+        if !group {
+            header.pack_end(&call);
+        }
 
         let messages = gtk::Box::new(gtk::Orientation::Vertical, 0);
         messages.add_css_class("thread-box");
@@ -1103,8 +1272,7 @@ impl Ui {
         attach.add_css_class("flat");
         attach.add_css_class("circular");
         attach.set_valign(gtk::Align::End);
-        attach.set_sensitive(false);
-        attach.set_tooltip_text(Some("Pictures and MMS arrive with MMS support"));
+        attach.set_tooltip_text(Some("Attach a picture or a file"));
         let send = gtk::Button::from_icon_name("go-up-symbolic");
         send.add_css_class("suggested-action");
         send.add_css_class("circular");
@@ -1116,12 +1284,45 @@ impl Ui {
         composer.append(&attach);
         composer.append(&frame);
         composer.append(&send);
+        // The files picked for the next message, above the composer.
+        let strip = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        strip.add_css_class("attachment-strip");
+        let strip_scroll = gtk::ScrolledWindow::builder()
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .child(&strip)
+            .visible(false)
+            .build();
+        let no_mms = label(
+            "Group messages need MMS, which this phone doesn't have",
+            &["dim-label"],
+        );
+        no_mms.set_wrap(true);
+        no_mms.set_margin_start(12);
+        no_mms.set_margin_end(12);
+        no_mms.set_margin_top(6);
+        no_mms.set_visible(false);
+        let no_number = label(
+            "This phone's number isn't known, so this group's messages also go \
+             to this phone. Add it in Settings, under MMS.",
+            &["dim-label"],
+        );
+        no_number.set_wrap(true);
+        no_number.set_margin_start(12);
+        no_number.set_margin_end(12);
+        no_number.set_margin_top(6);
+        no_number.set_visible(false);
+        let bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        bottom.append(&no_mms);
+        bottom.append(&no_number);
+        bottom.append(&strip_scroll);
+        bottom.append(&composer);
 
         let tv = adw::ToolbarView::new();
         tv.add_top_bar(&header);
         tv.add_top_bar(&self.banner());
         tv.set_content(Some(&scroller));
-        tv.add_bottom_bar(&composer);
+        tv.add_bottom_bar(&bottom);
         tv.set_bottom_bar_style(adw::ToolbarStyle::Raised);
         let page = adw::NavigationPage::builder()
             .title(&name)
@@ -1149,9 +1350,24 @@ impl Ui {
             anchor: Cell::new(None),
             saved_draft: RefCell::new(c.draft.clone()),
             actions,
+            group,
+            attachments: RefCell::new(Vec::new()),
+            strip,
+            strip_scroll,
+            attach: attach.clone(),
+            no_mms,
+            no_number,
         });
+        self.apply_mms(&t);
         self.thread_actions(&t, &number);
         self.wire_thread(&t);
+        let weak = Rc::downgrade(self);
+        let wt = Rc::downgrade(&t);
+        attach.connect_clicked(move |_| {
+            if let (Some(ui), Some(t)) = (weak.upgrade(), wt.upgrade()) {
+                ui.pick_attachments(&t);
+            }
+        });
         t
     }
 
@@ -1298,20 +1514,247 @@ impl Ui {
 
     fn update_send(&self, t: &Thread) {
         let text = Self::composer_text(t);
-        let has_text = !text.trim().is_empty();
-        t.send.set_sensitive(has_text && self.service.get());
+        let has_files = !t.attachments.borrow().is_empty();
+        let has_content = !text.trim().is_empty() || has_files;
+        let can_go = !t.group || self.mms.get();
+        t.send
+            .set_sensitive(has_content && self.service.get() && can_go);
         t.send.set_tooltip_text(Some(if self.service.get() {
             "Send"
         } else {
             "The messages service isn't running"
         }));
-        match segments::label(&text) {
+        // An MMS has no SMS parts to count.
+        match segments::label(&text).filter(|_| !has_files && !t.group) {
             Some(l) => {
                 t.counter.set_label(&l);
                 t.counter.set_visible(true);
             }
             None => t.counter.set_visible(false),
         }
+    }
+
+    // ---- attachments in the composer -----------------------------------------
+
+    fn pick_attachments(self: &Rc<Self>, t: &Rc<Thread>) {
+        let pictures = gtk::FileFilter::new();
+        pictures.set_name(Some("Pictures"));
+        pictures.add_mime_type("image/*");
+        let all = gtk::FileFilter::new();
+        all.set_name(Some("All files"));
+        all.add_pattern("*");
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&pictures);
+        filters.append(&all);
+        let dialog = gtk::FileDialog::builder()
+            .title("Attach")
+            .filters(&filters)
+            .default_filter(&pictures)
+            .build();
+        let weak = Rc::downgrade(self);
+        let wt = Rc::downgrade(t);
+        dialog.open_multiple(Some(&self.window), gio::Cancellable::NONE, move |res| {
+            let (Some(ui), Some(t), Ok(files)) = (weak.upgrade(), wt.upgrade(), res) else {
+                return;
+            };
+            for i in 0..files.n_items() {
+                let Some(path) = files
+                    .item(i)
+                    .and_downcast::<gio::File>()
+                    .and_then(|f| f.path())
+                else {
+                    continue;
+                };
+                let mime = mime_of(&path);
+                let mut list = t.attachments.borrow_mut();
+                if !list.iter().any(|a| a.path == path) {
+                    list.push(Attachment { path, mime });
+                }
+            }
+            ui.refresh_strip(&t);
+            ui.update_send(&t);
+        });
+    }
+
+    /// The preview strip: a thumbnail (or the file's name) per attachment,
+    /// each with a button that takes it out again.
+    fn refresh_strip(self: &Rc<Self>, t: &Rc<Thread>) {
+        while let Some(c) = t.strip.first_child() {
+            t.strip.remove(&c);
+        }
+        let list = t.attachments.borrow().clone();
+        t.strip_scroll.set_visible(!list.is_empty());
+        for (i, a) in list.iter().enumerate() {
+            let is_picture = a.mime.starts_with("image/") && pictures::probe(&a.path).is_some();
+            let preview: gtk::Widget = if is_picture {
+                let p = gtk::Picture::new();
+                p.set_content_fit(gtk::ContentFit::Cover);
+                p.set_size_request(72, 72);
+                p.set_overflow(gtk::Overflow::Hidden);
+                p.add_css_class("attachment-thumb");
+                self.show_picture(&p, &a.path, |p, tex| p.set_paintable(tex.as_ref()));
+                p.upcast()
+            } else {
+                let l = label(&file_label(&a.path), &["attachment-file"]);
+                l.set_max_width_chars(14);
+                l.set_ellipsize(pango::EllipsizeMode::Middle);
+                l.set_size_request(-1, 72);
+                l.upcast()
+            };
+            let remove = gtk::Button::from_icon_name("window-close-symbolic");
+            remove.add_css_class("circular");
+            remove.add_css_class("osd");
+            remove.set_halign(gtk::Align::End);
+            remove.set_valign(gtk::Align::Start);
+            remove.set_tooltip_text(Some("Remove"));
+            let weak = Rc::downgrade(self);
+            let wt = Rc::downgrade(t);
+            remove.connect_clicked(move |_| {
+                if let (Some(ui), Some(t)) = (weak.upgrade(), wt.upgrade()) {
+                    {
+                        let mut list = t.attachments.borrow_mut();
+                        if i < list.len() {
+                            list.remove(i);
+                        }
+                    }
+                    ui.refresh_strip(&t);
+                    ui.update_send(&t);
+                }
+            });
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(&preview));
+            overlay.add_overlay(&remove);
+            t.strip.append(&overlay);
+        }
+    }
+
+    /// Give `widget` its picture, decoded on a worker thread at most
+    /// [`PICTURE_PX`] on a side and kept for the next refresh: at once when
+    /// it was decoded before. A widget that is gone by its turn (a refresh
+    /// replaces them all) costs nothing.
+    fn show_picture<W: IsA<gtk::Widget>>(
+        self: &Rc<Self>,
+        widget: &W,
+        path: &Path,
+        show: impl Fn(&W, Option<gdk::Texture>) + 'static,
+    ) {
+        let known = self.textures.borrow().get(path).cloned();
+        if let Some(tex) = known {
+            return show(widget, tex);
+        }
+        let weak = Rc::downgrade(self);
+        let widget = widget.downgrade();
+        let path = path.to_path_buf();
+        let (put_back, take) = self.decoder.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if take.recv().await.is_err() {
+                return;
+            }
+            // Decoded for another widget meanwhile?
+            let known = weak
+                .upgrade()
+                .and_then(|ui| ui.textures.borrow().get(&path).cloned());
+            let tex = match known {
+                Some(tex) => tex,
+                None if widget.upgrade().is_none() => None,
+                None => {
+                    let file = path.clone();
+                    let tex = gio::spawn_blocking(move || pictures::decode(&file, PICTURE_PX))
+                        .await
+                        .unwrap_or(None);
+                    if let Some(ui) = weak.upgrade() {
+                        let mut cache = ui.textures.borrow_mut();
+                        if cache.len() >= TEXTURES_KEPT {
+                            cache.clear();
+                        }
+                        cache.insert(path, tex.clone());
+                    }
+                    tex
+                }
+            };
+            let _ = put_back.try_send(());
+            if let Some(w) = widget.upgrade() {
+                show(&w, tex);
+            }
+        });
+    }
+
+    /// A tap on an attachment: pictures, videos and sounds open in the app
+    /// for them, a few kinds after a question, and the rest can be saved.
+    fn open_part(self: &Rc<Self>, path: &Path, mime: &str) {
+        let name = file_label(path);
+        let ask = match pictures::opening(mime, &name, &mime_of(path)) {
+            pictures::Opening::Direct => return self.launch_file(path),
+            pictures::Opening::Ask => true,
+            pictures::Opening::SaveOnly => false,
+        };
+        let dialog = adw::AlertDialog::new(
+            Some(&name),
+            Some(if ask {
+                "Another app opens this file and may take in what is in it. \
+                 Open it only if you know who sent it."
+            } else {
+                "Messages doesn't open this kind of file. You can save it."
+            }),
+        );
+        dialog.add_responses(&[("cancel", "Cancel"), ("save", "Save")]);
+        if ask {
+            dialog.add_response("open", "Open");
+        }
+        dialog.set_close_response("cancel");
+        dialog.set_default_response(Some("cancel"));
+        let weak = Rc::downgrade(self);
+        let path = path.to_path_buf();
+        dialog.connect_response(None, move |_, r| {
+            let Some(ui) = weak.upgrade() else { return };
+            match r {
+                "open" => ui.launch_file(&path),
+                "save" => ui.save_part(&path),
+                _ => {}
+            }
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    /// Save a copy of an attachment where the owner says.
+    fn save_part(self: &Rc<Self>, path: &Path) {
+        let dialog = gtk::FileDialog::builder()
+            .title("Save attachment")
+            .initial_name(file_label(path))
+            .build();
+        let weak = Rc::downgrade(self);
+        let from = gio::File::for_path(path);
+        dialog.save(Some(&self.window), gio::Cancellable::NONE, move |res| {
+            let Ok(to) = res else { return };
+            glib::MainContext::default().spawn_local(async move {
+                let (copied, _) = from.copy_future(
+                    &to,
+                    gio::FileCopyFlags::OVERWRITE | gio::FileCopyFlags::TARGET_DEFAULT_PERMS,
+                    glib::Priority::DEFAULT,
+                );
+                let result = copied.await;
+                let Some(ui) = weak.upgrade() else { return };
+                ui.toast(match result {
+                    Ok(()) => "Saved",
+                    Err(e) => {
+                        tracing::warn!(error = %e, "attachment not saved");
+                        "Couldn't save the file"
+                    }
+                });
+            });
+        });
+    }
+
+    /// Open a file with the app the desktop picks for it.
+    fn launch_file(self: &Rc<Self>, path: &Path) {
+        let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(path)));
+        let weak = Rc::downgrade(self);
+        launcher.launch(Some(&self.window), gio::Cancellable::NONE, move |r| {
+            if let (Err(e), Some(ui)) = (r, weak.upgrade()) {
+                tracing::warn!(error = %e, "no app opened the attachment");
+                ui.toast("No app here opens that file");
+            }
+        });
     }
 
     fn save_thread_draft(&self, t: &Thread) {
@@ -1332,7 +1775,8 @@ impl Ui {
 
     fn send(self: &Rc<Self>, t: &Rc<Thread>) {
         let text = Self::composer_text(t).trim_end().to_string();
-        if text.trim().is_empty() {
+        let files = t.attachments.borrow().clone();
+        if text.trim().is_empty() && files.is_empty() {
             return;
         }
         let Some(proxy) = self.proxy() else {
@@ -1342,21 +1786,62 @@ impl Ui {
         t.buffer.set_text("");
         *t.saved_draft.borrow_mut() = String::new();
         let _ = self.store.set_draft(t.conv, "");
+        t.attachments.borrow_mut().clear();
+        self.refresh_strip(t);
+        self.update_send(t);
         t.stick_bottom.set(true);
         let conv = t.conv;
         let weak = Rc::downgrade(self);
         let wt = Rc::downgrade(t);
         glib::MainContext::default().spawn_local(async move {
-            let result = proxy.send_to_conversation(conv, &text).await;
+            // Text alone goes the 0.2 way, so an older agent still sends
+            // it; the agent turns a group's text into MMS itself.
+            let result = if files.is_empty() {
+                proxy.send_to_conversation(conv, &text).await
+            } else {
+                let owned: Vec<(String, String)> = files
+                    .iter()
+                    .map(|a| (a.path.to_string_lossy().into_owned(), a.mime.clone()))
+                    .collect();
+                let pairs: Vec<(&str, &str)> = owned
+                    .iter()
+                    .map(|(p, m)| (p.as_str(), m.as_str()))
+                    .collect();
+                proxy
+                    .send_to_conversation_with_attachments(conv, &text, &pairs)
+                    .await
+            };
             let Some(ui) = weak.upgrade() else { return };
             match result {
                 Ok(id) => tracing::info!(message = id, "message handed to the service"),
+                // Kept as "Not sent" in the thread, for Retry.
+                Err(e) if error_is(&e, omatel_api::errors::MMS_UNAVAILABLE) => {
+                    ui.toast("Not sent: the MMS service isn't running");
+                }
                 Err(e) => {
-                    tracing::warn!(error = %e, "sending failed");
-                    ui.toast("Couldn't send the message");
+                    if let Some(why) = refusal(&e) {
+                        tracing::info!("an attachment was refused");
+                        let dialog = adw::AlertDialog::new(Some("Not sent"), Some(why));
+                        dialog.add_response("ok", "OK");
+                        dialog.present(Some(&ui.window));
+                    } else {
+                        tracing::warn!(error = %e, "sending failed");
+                        ui.toast(
+                            if error_is(&e, "org.freedesktop.DBus.Error.UnknownMethod") {
+                                "Pictures need omatel-agent 0.3 or newer"
+                            } else {
+                                "Couldn't send the message"
+                            },
+                        );
+                    }
                     if let Some(t) = wt.upgrade() {
                         if Self::composer_text(&t).is_empty() {
                             t.buffer.set_text(&text);
+                        }
+                        if t.attachments.borrow().is_empty() {
+                            *t.attachments.borrow_mut() = files;
+                            ui.refresh_strip(&t);
+                            ui.update_send(&t);
                         }
                     }
                 }
@@ -1411,25 +1896,42 @@ impl Ui {
         for (i, m) in msgs.iter().enumerate() {
             let prev = i.checked_sub(1).map(|p| &msgs[p]);
             let next = msgs.get(i + 1);
-            if prev.is_none_or(|p| format::new_day(p.at, m.at, &tz)) {
+            let new_day = prev.is_none_or(|p| format::new_day(p.at, m.at, &tz));
+            if new_day {
                 let sep = gtk::Label::new(Some(&format::day_separator(m.at, &now)));
                 sep.add_css_class("day-separator");
                 t.messages.append(&sep);
             }
-            let last_of_group =
-                next.is_none_or(|n| n.direction != m.direction || n.at - m.at > 10 * 60_000);
+            let last_of_group = next.is_none_or(|n| {
+                n.direction != m.direction || n.sender != m.sender || n.at - m.at > 10 * 60_000
+            });
             let show_meta = last_of_group
                 || (m.direction == Direction::Out
                     && m.state != MessageState::Sent
                     && m.state != MessageState::Delivered);
-            t.messages.append(&self.bubble(m, show_meta, &tz));
+            // In a group, who wrote it, above the first of their run.
+            let sender = (t.group
+                && m.direction == Direction::In
+                && !m.sender.is_empty()
+                && (new_day
+                    || prev.is_none_or(|p| p.direction != m.direction || p.sender != m.sender)))
+            .then(|| self.name_for(&m.sender));
+            t.messages
+                .append(&self.bubble(&c, m, show_meta, sender.as_deref(), &tz));
         }
         if t.page.parent().is_some() && self.window.is_active() || self.script_running.get() {
             self.mark_read(t.conv);
         }
     }
 
-    fn bubble(self: &Rc<Self>, m: &Message, meta: bool, tz: &chrono::Local) -> gtk::Widget {
+    fn bubble(
+        self: &Rc<Self>,
+        c: &Conversation,
+        m: &Message,
+        meta: bool,
+        sender: Option<&str>,
+        tz: &chrono::Local,
+    ) -> gtk::Widget {
         let out = m.direction == Direction::Out;
         let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
         col.add_css_class("bubble-row");
@@ -1438,6 +1940,40 @@ impl Ui {
         } else {
             gtk::Align::Start
         });
+        let side = if out {
+            gtk::Align::End
+        } else {
+            gtk::Align::Start
+        };
+        if let Some(name) = sender {
+            let l = label(name, &["bubble-sender"]);
+            l.set_halign(side);
+            col.append(&l);
+        }
+        let parts = if m.transport == "mms" {
+            self.store.parts(m.id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        // Pictures of someone who isn't a contact wait for a tap.
+        let known = parts.is_empty() || out || {
+            // In a group, a message without a sender is a stranger's.
+            let number = if m.sender.is_empty() && c.numbers.len() < 2 {
+                Self::primary_number(c)
+            } else {
+                m.sender.clone()
+            };
+            self.book.borrow().lookup(&number).is_some()
+        };
+        for p in &parts {
+            let w = self.part_widget(p, known);
+            w.set_halign(side);
+            col.append(&w);
+        }
+        if m.body.is_empty() && !parts.is_empty() {
+            self.bubble_meta(&col, m, meta, side, tz);
+            return col.upcast();
+        }
         let text = gtk::Label::builder()
             .label(&m.body)
             .wrap(true)
@@ -1457,17 +1993,27 @@ impl Ui {
             gtk::Align::Start
         });
         col.append(&text);
+        self.bubble_meta(&col, m, meta, side, tz);
+        col.upcast()
+    }
+
+    /// The line under a bubble, and the tap on a failed one.
+    fn bubble_meta(
+        self: &Rc<Self>,
+        col: &gtk::Box,
+        m: &Message,
+        meta: bool,
+        side: gtk::Align,
+        tz: &chrono::Local,
+    ) {
+        let out = m.direction == Direction::Out;
         if meta {
             let l = gtk::Label::new(Some(&format::delivery(m, tz)));
             l.add_css_class("bubble-meta");
             if out && m.state == MessageState::Failed {
                 l.add_css_class("error");
             }
-            l.set_halign(if out {
-                gtk::Align::End
-            } else {
-                gtk::Align::Start
-            });
+            l.set_halign(side);
             l.set_margin_start(6);
             l.set_margin_end(6);
             col.append(&l);
@@ -1483,14 +2029,173 @@ impl Ui {
             });
             col.add_controller(click);
         }
-        col.upcast()
+    }
+
+    /// An attachment in a bubble: the picture itself, or a row with the
+    /// file's name and size. A tap opens it, as far as [`Ui::open_part`]
+    /// lets it. A picture from someone who isn't a contact (`known` false)
+    /// isn't even looked at before a tap on its row.
+    fn part_widget(self: &Rc<Self>, p: &Part, known: bool) -> gtk::Widget {
+        let path = p.path(&omatel_store::data_dir());
+        if !p.is_image() {
+            return self.file_row(p, &path);
+        }
+        // A plain box, so the row can make way for the picture.
+        let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        if known || self.revealed.borrow().contains(&path) {
+            self.fill_picture(&holder, p, &path);
+            return holder.upcast();
+        }
+        let row = self.row_button("image-x-generic-symbolic", "Picture", "Tap to show");
+        let weak = Rc::downgrade(self);
+        let weak_holder = holder.downgrade();
+        let p = p.clone();
+        row.connect_clicked(move |_| {
+            if let (Some(ui), Some(holder)) = (weak.upgrade(), weak_holder.upgrade()) {
+                ui.revealed.borrow_mut().insert(path.clone());
+                // The row goes: its focus would move on to the message's
+                // text and select it.
+                gtk::prelude::GtkWindowExt::set_focus(&ui.window, None::<&gtk::Widget>);
+                ui.fill_picture(&holder, &p, &path);
+            }
+        });
+        holder.append(&row);
+        holder.upcast()
+    }
+
+    /// Put a picture in its place in a bubble: its room at once, the
+    /// picture when it is decoded. One that isn't shown is a file's row.
+    fn fill_picture(self: &Rc<Self>, holder: &gtk::Box, p: &Part, path: &Path) {
+        while let Some(c) = holder.first_child() {
+            holder.remove(&c);
+        }
+        let failed = matches!(self.textures.borrow().get(path), Some(None));
+        let Some((w, h)) = pictures::probe(path).filter(|_| !failed) else {
+            holder.append(&self.file_row(p, path));
+            return;
+        };
+        let (w, h) = picture_size(w as i32, h as i32);
+        let pic = gtk::Picture::new();
+        pic.set_content_fit(gtk::ContentFit::Cover);
+        pic.set_size_request(w, h);
+        pic.set_overflow(gtk::Overflow::Hidden);
+        pic.add_css_class("bubble-picture");
+        pic.set_can_shrink(true);
+        let weak = Rc::downgrade(self);
+        let click = gtk::GestureClick::new();
+        let (file, mime) = (path.to_path_buf(), p.mime.clone());
+        click.connect_released(move |g, _, _, _| {
+            g.set_state(gtk::EventSequenceState::Claimed);
+            if let Some(ui) = weak.upgrade() {
+                ui.open_part(&file, &mime);
+            }
+        });
+        pic.add_controller(click);
+        // A picture asks for its full size; the clamps hold it to the
+        // bubble's.
+        let tall = adw::Clamp::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .maximum_size(h)
+            .tightening_threshold(h)
+            .child(&pic)
+            .build();
+        let wide = adw::Clamp::builder()
+            .maximum_size(w)
+            .tightening_threshold(w)
+            .child(&tall)
+            .build();
+        holder.append(&wide);
+        let weak = Rc::downgrade(self);
+        let (p, path) = (p.clone(), path.to_path_buf());
+        self.show_picture(holder, &path.clone(), move |holder, tex| {
+            match (tex, weak.upgrade()) {
+                (Some(tex), _) => {
+                    // Its real shape: the header doesn't say how a photo
+                    // is turned.
+                    let (w, h) = picture_size(tex.width(), tex.height());
+                    pic.set_size_request(w, h);
+                    for (clamp, size) in [(&wide, w), (&tall, h)] {
+                        clamp.set_maximum_size(size);
+                        clamp.set_tightening_threshold(size);
+                    }
+                    pic.set_paintable(Some(&tex));
+                }
+                (None, Some(ui)) => {
+                    holder.remove(&wide);
+                    holder.append(&ui.file_row(&p, &path));
+                }
+                _ => {}
+            }
+        });
+    }
+
+    /// An attachment as a row with the file's name and size.
+    fn file_row(self: &Rc<Self>, p: &Part, path: &Path) -> gtk::Widget {
+        let ct = gio::content_type_from_mime_type(&p.mime)
+            .unwrap_or_else(|| "application/octet-stream".into());
+        let b = self.row_button("", &file_label(path), &format::file_size(p.size));
+        if let Some(icon) = b
+            .child()
+            .and_then(|row| row.first_child())
+            .and_downcast::<gtk::Image>()
+        {
+            icon.set_from_gicon(&gio::content_type_get_symbolic_icon(&ct));
+        }
+        let weak = Rc::downgrade(self);
+        let (path, mime) = (path.to_path_buf(), p.mime.clone());
+        b.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.open_part(&path, &mime);
+            }
+        });
+        b.upcast()
+    }
+
+    /// A button with an icon and two lines, for a file in a bubble.
+    fn row_button(&self, icon: &str, title: &str, below: &str) -> gtk::Button {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        row.append(&gtk::Image::from_icon_name(icon));
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let name = label(title, &[]);
+        name.set_ellipsize(pango::EllipsizeMode::Middle);
+        name.set_max_width_chars(22);
+        text.append(&name);
+        text.append(&label(below, &["dim-label", "caption"]));
+        row.append(&text);
+        let b = gtk::Button::builder().child(&row).build();
+        b.add_css_class("bubble-file");
+        b
+    }
+
+    /// The message as the list shows it: an MMS without text says what it
+    /// carries ("Picture").
+    fn with_stand_in(&self, mut m: Message) -> Message {
+        if m.transport == "mms" && m.body.trim().is_empty() {
+            let parts = self.store.parts(m.id).unwrap_or_default();
+            let mimes: Vec<&str> = parts.iter().map(|p| p.mime.as_str()).collect();
+            m.body = format::parts_stand_in(&mimes).to_string();
+        }
+        m
     }
 
     fn failed_menu(self: &Rc<Self>, id: i64) {
         let w = Rc::downgrade(self);
         let w2 = w.clone();
+        // The agent's reason, when it gave one ("The MMS service isn't
+        // running", "Too big for MMS: ...").
+        let why = self
+            .store
+            .message(id)
+            .ok()
+            .flatten()
+            .and_then(|m| m.error)
+            .filter(|e| e.chars().next().is_some_and(char::is_uppercase));
+        let title = match &why {
+            Some(w) => format!("Not sent: {w}"),
+            None => "Message not sent".into(),
+        };
         self.sheet(
-            "Message not sent",
+            &title,
             vec![
                 (
                     "Retry".into(),
@@ -1575,10 +2280,24 @@ impl Ui {
             .vexpand(true)
             .child(&suggestions)
             .build();
+        // The people picked for a group message, and the button that
+        // starts it. One tap on a suggestion still opens a one-to-one
+        // thread; its + adds it to the group instead.
+        let chips = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .max_children_per_line(3)
+            .visible(false)
+            .build();
+        chips.add_css_class("recipient-chips");
+        let start = gtk::Button::with_label("Start");
+        start.add_css_class("suggested-action");
+        start.set_visible(false);
         let header = adw::HeaderBar::new();
+        header.pack_end(&start);
         let tv = adw::ToolbarView::new();
         tv.add_top_bar(&header);
         tv.add_top_bar(&to_row);
+        tv.add_top_bar(&chips);
         tv.set_content(Some(&scroll));
         let page = adw::NavigationPage::builder()
             .title("New message")
@@ -1591,6 +2310,15 @@ impl Ui {
             suggestions,
             numbers: RefCell::new(Vec::new()),
             body: RefCell::new(None),
+            chosen: RefCell::new(Vec::new()),
+            chips,
+            start,
+        });
+        let weak = Rc::downgrade(self);
+        c.start.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.compose_start();
+            }
         });
         let weak = Rc::downgrade(self);
         c.to.connect_changed(move |_| {
@@ -1606,11 +2334,12 @@ impl Ui {
                 .borrow()
                 .as_ref()
                 .and_then(|c| c.numbers.borrow().first().cloned());
-            match first {
-                Some(n) => ui.compose_to(&n),
-                None if !e.text().trim().is_empty() => ui.compose_to(&e.text()),
-                None => {}
-            }
+            let pick = match first {
+                Some(n) => n,
+                None if !e.text().trim().is_empty() => e.text().to_string(),
+                None => return ui.compose_start(),
+            };
+            ui.pick_recipient(&pick);
         });
         let weak = Rc::downgrade(self);
         c.suggestions.connect_row_activated(move |_, row| {
@@ -1621,7 +2350,7 @@ impl Ui {
                 .as_ref()
                 .and_then(|c| c.numbers.borrow().get(row.index() as usize).cloned());
             if let Some(n) = n {
-                ui.compose_to(&n);
+                ui.pick_recipient(&n);
             }
         });
         *self.compose.borrow_mut() = Some(c.clone());
@@ -1649,6 +2378,9 @@ impl Ui {
                 .activatable(true)
                 .build();
             row.add_prefix(&gtk::Image::from_icon_name("mail-send-symbolic"));
+            if self.mms.get() {
+                row.add_suffix(&self.add_button(&dial));
+            }
             c.suggestions.append(&row);
             numbers.push(dial);
         }
@@ -1666,6 +2398,9 @@ impl Ui {
                     .activatable(true)
                     .build();
                 row.add_prefix(&initials_label(&name));
+                if self.mms.get() {
+                    row.add_suffix(&self.add_button(&p.number));
+                }
                 c.suggestions.append(&row);
                 numbers.push(p.number.clone());
             }
@@ -1673,13 +2408,114 @@ impl Ui {
         *c.numbers.borrow_mut() = numbers;
     }
 
-    fn compose_to(self: &Rc<Self>, raw: &str) {
+    /// A suggestion's "+": add it to the group being put together.
+    fn add_button(self: &Rc<Self>, raw: &str) -> gtk::Button {
+        let b = gtk::Button::from_icon_name("list-add-symbolic");
+        b.add_css_class("flat");
+        b.set_valign(gtk::Align::Center);
+        b.set_tooltip_text(Some("Add to a group message"));
+        let weak = Rc::downgrade(self);
+        let raw = raw.to_string();
+        b.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.add_recipient(&raw);
+            }
+        });
+        b
+    }
+
+    /// A tapped suggestion: the thread with that person, or, while a
+    /// group is being put together, one more member.
+    fn pick_recipient(self: &Rc<Self>, raw: &str) {
+        let grouping = self
+            .compose
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| !c.chosen.borrow().is_empty());
+        if grouping {
+            self.add_recipient(raw);
+        } else {
+            self.compose_to(&[raw.to_string()]);
+        }
+    }
+
+    fn add_recipient(self: &Rc<Self>, raw: &str) {
+        let Some(c) = self.compose.borrow().clone() else {
+            return;
+        };
+        let region = self.region();
+        let key = number::normalize(raw, &region);
+        if key.is_empty() {
+            return;
+        }
+        {
+            let mut chosen = c.chosen.borrow_mut();
+            if !chosen.iter().any(|n| number::normalize(n, &region) == key) {
+                chosen.push(raw.trim().to_string());
+            }
+        }
+        c.to.set_text("");
+        self.refresh_chips();
+        c.to.grab_focus();
+    }
+
+    /// The chosen people as buttons that take them out again.
+    fn refresh_chips(self: &Rc<Self>) {
+        let Some(c) = self.compose.borrow().clone() else {
+            return;
+        };
+        c.chips.remove_all();
+        let chosen = c.chosen.borrow().clone();
+        for (i, n) in chosen.iter().enumerate() {
+            let inner = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            inner.append(&label(&self.name_for(n), &[]));
+            inner.append(&gtk::Image::from_icon_name("window-close-symbolic"));
+            let chip = gtk::Button::builder().child(&inner).build();
+            chip.add_css_class("pill");
+            chip.set_halign(gtk::Align::Start);
+            chip.set_tooltip_text(Some("Remove"));
+            let weak = Rc::downgrade(self);
+            chip.connect_clicked(move |_| {
+                let Some(ui) = weak.upgrade() else { return };
+                if let Some(c) = ui.compose.borrow().as_ref() {
+                    let mut chosen = c.chosen.borrow_mut();
+                    if i < chosen.len() {
+                        chosen.remove(i);
+                    }
+                }
+                ui.refresh_chips();
+            });
+            c.chips.append(&chip);
+        }
+        c.chips.set_visible(!chosen.is_empty());
+        c.start.set_visible(!chosen.is_empty());
+    }
+
+    /// Start the message to everyone chosen (and a number still typed).
+    fn compose_start(self: &Rc<Self>) {
+        let Some(c) = self.compose.borrow().clone() else {
+            return;
+        };
+        let mut to = c.chosen.borrow().clone();
+        let typed = c.to.text().to_string();
+        let dial = number::sanitize_dial_string(&typed);
+        if dial.chars().filter(char::is_ascii_digit).count() >= 3
+            && !typed.chars().any(char::is_alphabetic)
+        {
+            to.push(dial);
+        }
+        if !to.is_empty() {
+            self.compose_to(&to);
+        }
+    }
+
+    fn compose_to(self: &Rc<Self>, raws: &[String]) {
         let body = self
             .compose
             .borrow_mut()
             .take()
             .and_then(|c| c.body.borrow_mut().take());
-        self.open_number(raw);
+        self.open_numbers(raws);
         if let (Some(b), Some(t)) = (body, self.thread.borrow().as_ref()) {
             t.buffer.set_text(&b);
         }
@@ -1876,7 +2712,7 @@ impl Ui {
             .title("Sending")
             .description(
                 "The region is two letters (US, GB) for numbers written without a country code; \
-                 leave it blank to take it from the language.",
+                 leave it blank to take it from the phone's time zone or language.",
             )
             .build();
         sending.add(&switch(
@@ -1915,18 +2751,10 @@ impl Ui {
         sending.add(&region);
         page.add(&sending);
 
-        let mms = adw::PreferencesGroup::builder()
-            .title("MMS")
-            .description("Pictures, group messages and MMS arrive in a later update.")
-            .build();
-        for title in ["MMSC", "MMS proxy", "MMS access point (APN)"] {
-            let row = adw::EntryRow::builder()
-                .title(title)
-                .sensitive(false)
-                .build();
-            mms.add(&row);
+        // mmsd-tng's settings mean nothing on a phone without it.
+        if self.mms.get() {
+            page.add(&self.mms_settings());
         }
-        page.add(&mms);
         dialog.add(&page);
         let weak = Rc::downgrade(self);
         dialog.connect_closed(move |_| {
@@ -1936,6 +2764,121 @@ impl Ui {
         });
         dialog.present(Some(&self.window));
         *self.settings.borrow_mut() = Some(dialog);
+    }
+
+    /// mmsd-tng's settings (see mmsconfig): through mmsd-tng while it
+    /// runs, so they apply at once, else in its file.
+    fn mms_settings(self: &Rc<Self>) -> adw::PreferencesGroup {
+        let group = adw::PreferencesGroup::builder()
+            .title("MMS")
+            .description(
+                "Pictures and group messages go through mmsd-tng. Leave the MMSC empty \
+                 to look it up for your carrier, and the proxy empty when there is none. \
+                 If this phone's number is empty, fill it in: group messages need it to \
+                 leave this phone out of their members.",
+            )
+            .build();
+        let status = adw::ActionRow::builder()
+            .title("MMS service")
+            .subtitle("Checking…")
+            .build();
+        group.add(&status);
+        let rows: Vec<(&'static str, adw::EntryRow)> = [
+            (mmsconfig::MMSC, "MMSC (http://…)"),
+            (mmsconfig::PROXY, "MMS proxy (host:port)"),
+            (mmsconfig::APN, "MMS access point (APN)"),
+            (mmsconfig::NUMBER, "This phone's number"),
+        ]
+        .into_iter()
+        .map(|(key, title)| {
+            let row = adw::EntryRow::builder()
+                .title(title)
+                .show_apply_button(true)
+                .input_purpose(match key {
+                    mmsconfig::MMSC => gtk::InputPurpose::Url,
+                    mmsconfig::NUMBER => gtk::InputPurpose::Phone,
+                    _ => gtk::InputPurpose::FreeForm,
+                })
+                .sensitive(false)
+                .build();
+            group.add(&row);
+            (key, row)
+        })
+        .collect();
+        for (key, row) in &rows {
+            let weak = Rc::downgrade(self);
+            let status = status.clone();
+            let key = *key;
+            row.connect_apply(move |r| {
+                let Some(ui) = weak.upgrade() else { return };
+                let typed = r.text();
+                let mut text = typed.to_string();
+                if key == mmsconfig::NUMBER {
+                    // With its country code; what isn't a number stays as
+                    // it is, for the check to refuse.
+                    text = number::to_e164(&text, &ui.region()).unwrap_or(text);
+                }
+                if let Err(why) = mmsconfig::check(key, &text) {
+                    ui.toast(why);
+                    return;
+                }
+                let row = r.clone();
+                let status = status.clone();
+                let conn = ui.conn.borrow().clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let saved = mmsconfig::save(conn.as_ref(), key, &text).await;
+                    let answered = saved.is_ok();
+                    ui.toast(match saved {
+                        Ok(mmsconfig::Saved::Now) => "Saved; mmsd-tng uses it now",
+                        Ok(mmsconfig::Saved::AtStart) => "Saved; mmsd-tng uses it when it starts",
+                        Ok(mmsconfig::Saved::Restarted) => "Saved, and mmsd-tng restarted",
+                        Ok(mmsconfig::Saved::SimNumber) => "Not saved: the SIM sets the number",
+                        Err(e) => {
+                            tracing::warn!(error = %e, "MMS setting not saved");
+                            "Couldn't save the MMS setting"
+                        }
+                    });
+                    if key == mmsconfig::NUMBER && answered {
+                        // The number in use, unless more was typed meanwhile.
+                        let (now, _) = mmsconfig::load(conn.as_ref()).await;
+                        if row.text() == typed {
+                            // Our change, not the owner's: no apply button.
+                            row.set_show_apply_button(false);
+                            row.set_text(&now.number);
+                            row.set_show_apply_button(true);
+                        }
+                    }
+                    Ui::show_mms_status(&status, conn.as_ref()).await;
+                });
+            });
+        }
+        let conn = self.conn.borrow().clone();
+        glib::MainContext::default().spawn_local(async move {
+            let (current, _) = mmsconfig::load(conn.as_ref()).await;
+            for (key, row) in &rows {
+                row.set_text(match *key {
+                    mmsconfig::MMSC => &current.mmsc,
+                    mmsconfig::PROXY => &current.proxy,
+                    mmsconfig::NUMBER => &current.number,
+                    _ => &current.apn,
+                });
+                row.set_sensitive(true);
+            }
+            Ui::show_mms_status(&status, conn.as_ref()).await;
+        });
+        group
+    }
+
+    async fn show_mms_status(row: &adw::ActionRow, conn: Option<&zbus::Connection>) {
+        let running = match conn {
+            Some(c) => mmsconfig::running(c).await,
+            None => false,
+        };
+        row.set_subtitle(if running {
+            "mmsd-tng is running: changes apply at once"
+        } else {
+            "mmsd-tng isn't running: changes apply when it starts"
+        });
     }
 
     fn export(self: &Rc<Self>) {
@@ -2024,6 +2967,16 @@ impl Ui {
                             t.buffer.set_text(&text);
                         }
                     }
+                    Step::Attach(path) => {
+                        let thread = ui.thread.borrow().clone();
+                        if let Some(t) = thread {
+                            let mime = mime_of(&path);
+                            t.attachments.borrow_mut().push(Attachment { path, mime });
+                            ui.refresh_strip(&t);
+                            ui.update_send(&t);
+                        }
+                    }
+                    Step::Add(number) => ui.add_recipient(&number),
                     Step::Search(text) => {
                         ui.nav.pop_to_tag("list");
                         ui.search.set_text(&text);
@@ -2162,6 +3115,56 @@ impl ConversationList {
             stack,
             archived,
         }
+    }
+}
+
+/// A picture's size in a bubble: 240 pixels wide at most, 320 high,
+/// keeping its shape (a very thin one is cut to fit).
+fn picture_size(w: i32, h: i32) -> (i32, i32) {
+    if w <= 0 || h <= 0 {
+        return (240, 180);
+    }
+    let width = w.min(240);
+    let height = (width as i64 * h as i64 / w as i64) as i32;
+    (width, height.clamp(60, 320))
+}
+
+/// The file's name, for a row that shows it.
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// A file's MIME type, from its name and contents.
+fn mime_of(path: &Path) -> String {
+    gio::File::for_path(path)
+        .query_info(
+            "standard::content-type",
+            gio::FileQueryInfoFlags::NONE,
+            gio::Cancellable::NONE,
+        )
+        .ok()
+        .and_then(|i| i.content_type())
+        .and_then(|ct| gio::content_type_get_mime_type(&ct))
+        .map(|m| m.to_string())
+        .unwrap_or_else(|| "application/octet-stream".into())
+}
+
+/// Whether a D-Bus call failed with this error name.
+fn error_is(e: &zbus::Error, name: &str) -> bool {
+    matches!(e, zbus::Error::MethodError(n, _, _) if n.as_str() == name)
+}
+
+/// Why the agent refused an attachment, in its words for the owner.
+fn refusal(e: &zbus::Error) -> Option<&str> {
+    match e {
+        zbus::Error::MethodError(n, why, _)
+            if n.as_str() == omatel_api::errors::ATTACHMENT_REFUSED =>
+        {
+            why.as_deref()
+        }
+        _ => None,
     }
 }
 

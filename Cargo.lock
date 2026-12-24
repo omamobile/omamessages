@@ -260,6 +260,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
+name = "bytes"
+version = "1.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
 name = "cairo-rs"
 version = "0.22.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1143,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "omamessages"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1165,8 +1171,8 @@ dependencies = [
 
 [[package]]
 name = "omatel-api"
-version = "0.2.1"
-source = "git+https://github.com/omamobile/omatel?tag=v0.2.1#4537d9114df519986e872bd1210ab53b313d15dd"
+version = "0.3.0"
+source = "git+https://github.com/omamobile/omatel?tag=v0.3.0#b7b92a0209ee1e3941a08d47e1489463e70c59f8"
 dependencies = [
  "serde",
  "toml 0.9.12+spec-1.1.0",
@@ -1176,8 +1182,8 @@ dependencies = [
 
 [[package]]
 name = "omatel-contacts"
-version = "0.2.1"
-source = "git+https://github.com/omamobile/omatel?tag=v0.2.1#4537d9114df519986e872bd1210ab53b313d15dd"
+version = "0.3.0"
+source = "git+https://github.com/omamobile/omatel?tag=v0.3.0#b7b92a0209ee1e3941a08d47e1489463e70c59f8"
 dependencies = [
  "phonenumber",
  "thiserror",
@@ -1186,8 +1192,8 @@ dependencies = [
 
 [[package]]
 name = "omatel-mock"
-version = "0.2.1"
-source = "git+https://github.com/omamobile/omatel?tag=v0.2.1#4537d9114df519986e872bd1210ab53b313d15dd"
+version = "0.3.0"
+source = "git+https://github.com/omamobile/omatel?tag=v0.3.0#b7b92a0209ee1e3941a08d47e1489463e70c59f8"
 dependencies = [
  "anyhow",
  "clap",
@@ -1203,8 +1209,8 @@ dependencies = [
 
 [[package]]
 name = "omatel-store"
-version = "0.2.1"
-source = "git+https://github.com/omamobile/omatel?tag=v0.2.1#4537d9114df519986e872bd1210ab53b313d15dd"
+version = "0.3.0"
+source = "git+https://github.com/omamobile/omatel?tag=v0.3.0#b7b92a0209ee1e3941a08d47e1489463e70c59f8"
 dependencies = [
  "omatel-contacts",
  "rusqlite",
@@ -1216,8 +1222,8 @@ dependencies = [
 
 [[package]]
 name = "omatel-theme"
-version = "0.2.1"
-source = "git+https://github.com/omamobile/omatel?tag=v0.2.1#4537d9114df519986e872bd1210ab53b313d15dd"
+version = "0.3.0"
+source = "git+https://github.com/omamobile/omatel?tag=v0.3.0#b7b92a0209ee1e3941a08d47e1489463e70c59f8"
 dependencies = [
  "gtk4",
  "libadwaita",
@@ -1606,6 +1612,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b3dc8af474f516a851ff4bd12db780f948b9250ad37211e4eec0bccea54e01b"
 
 [[package]]
+name = "socket2"
+version = "0.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
+dependencies = [
+ "libc",
+ "windows-sys",
+]
+
+[[package]]
 name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1761,11 +1777,14 @@ version = "1.53.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce3335fa71841cda333a58d7615b03901380ecf09d59b3296d21f8bbac0dde4e"
 dependencies = [
+ "bytes",
  "libc",
  "mio",
  "pin-project-lite",
  "signal-hook-registry",
+ "socket2",
  "tokio-macros",
+ "tracing",
  "windows-sys",
 ]
 
@@ -1956,6 +1975,7 @@ version = "1.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cc1186384beb7dd8eedea376413fd654937285ea6c9cfbb928dc3043ea4b606"
 dependencies = [
+ "getrandom",
  "js-sys",
  "serde_core",
  "wasm-bindgen",
@@ -2138,6 +2158,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

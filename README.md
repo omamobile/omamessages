@@ -7,7 +7,9 @@ behaves like AOSP's Messaging app; none of AOSP's code is used.
 Messages talks to the modem through **omatel-agent**, the background service
 it shares with Phone, from the
 [omatel](https://github.com/omamobile/omatel) repository. The agent keeps
-running when the app is closed: it stores every incoming SMS, notifies you with an inline reply, and sends messages.
+running when the app is closed: it stores every incoming SMS and MMS, notifies you with an inline reply, and sends messages.
+MMS (pictures, other attachments and group conversations) go through
+mmsd-tng, which the agent talks to.
 Messages reads the same stores and address book as the agent, and uses
 omatel's shared crates, pinned to an omatel release tag.
 
@@ -18,14 +20,41 @@ omatel's shared crates, pinned to an omatel release tag.
 - Threads with bubbles, day separators and the state of each message
   (Sending, Sent, Delivered, Not sent with a tap to retry). Older messages
   load as you scroll up. The composer counts SMS parts.
-- Writing to a contact or to any number, blocking, and settings
-  (notifications, what the lock screen shows, delivery reports).
+- MMS: pictures (JPEG, PNG, GIF and WebP, up to 25 megapixels) shown in
+  their bubbles, those of people who aren't in your contacts after a tap;
+  other attachments as a file row. A tap opens pictures, videos and sounds
+  in the app your desktop picks, asks first for contact cards, calendars
+  and PDFs, and offers to save anything else, also a file whose name
+  doesn't fit its type. The attach button picks
+  pictures (or any file) for the next message, shown above the composer
+  until it goes. Group conversations show who wrote each message.
+- Writing to a contact, to any number, or to several people at once (the
+  + on a suggestion adds a person to a group message), blocking, and
+  settings (notifications, what the lock screen shows, delivery reports,
+  and mmsd-tng's MMSC, MMS proxy, MMS APN and this phone's own number).
 - Export and import of all messages as JSON (`omamessages --export FILE`,
   `--import FILE`; the format is in omatel's `docs/export-format.md`).
 - `sms:`, `smsto:`, `mms:` and `mmsto:` links, with `?body=`.
 
-Not yet: MMS, pictures and group messages (they arrive with mmsd-tng; the
-attach button is there, disabled), and RCS (not planned).
+Not yet: RCS (not planned). Messages doesn't shrink pictures to the
+carrier's size limit yet (the agent says when one is too big). The agent
+takes their metadata out, so they don't say where they were taken.
+
+**MMS settings.** mmsd-tng keeps the carrier's MMSC, MMS proxy and MMS APN
+and this phone's own number in `~/.mms/modemmanager/mms`. Messages'
+settings change them through mmsd-tng's own D-Bus interface while it runs
+(they apply at once), and in that file while it doesn't (mmsd-tng reads it
+when it starts). An empty MMSC lets mmsd-tng look the carrier up; an empty
+proxy is "none".
+
+The own number is what leaves this phone out of a group's members.
+mmsd-tng goes by the SIM's when ModemManager gives one, and then takes no
+other. Where it doesn't, as on a phone whose modem runs through
+`omamobile-mmd`, fill it in before the first group message, with or without
+the country code (Messages adds the region's). mmsd-tng 2.6.4 doesn't apply
+it again when it starts;
+[mmsd!133](https://gitlab.com/kop316/mmsd/-/merge_requests/133), merged
+after that release, fixes that.
 
 ## Install
 
