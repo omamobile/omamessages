@@ -32,7 +32,13 @@ bin/cross package     # pkgbuild/omamessages-<version>-1-aarch64.pkg.tar.zst
 - `scripts/ui-shots.sh`: every page at 456x900 in a headless Weston inside
   a container (never on your desktop), on fictional demo data
   (`examples/demo-data.rs`), without the agent, into
-  `target/ui-shots/omamessages/`.
+  `target/ui-shots/omamessages/`. The same script also writes the car
+  window at `800x480` and `1280x720` (`12-car-*.png`, `13-car-*.png`).
+- `scripts/car-ui-test.sh` runs the car window's own test
+  (`src/app/car/tests.rs`) in the same container, with stand-ins for the
+  agent, voxtype, spd-say and Hyprland's lock. `cargo test` skips it,
+  because it needs a compositor. Run it after a change to
+  `src/app/car.rs`. It also writes `14-car-*.png` to `18-car-*.png`.
 - The agent, its D-Bus API and the whole chain down to the modem are
   tested in omatel. Its `scripts/ui-shots-live.sh` runs both apps, from
   checkouts next to omatel, with the agent and a scripted ModemManager.

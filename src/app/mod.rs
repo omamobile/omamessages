@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The window: the conversation list, threads, compose, archived and
-//! blocked pages, settings, and the script runner for screenshots.
+//! blocked pages, settings, the car display, and the script runner for
+//! screenshots.
 //!
 //! Data comes from the message store the agent writes (attachments are
 //! files in its data directory, listed in the store's `parts`); sending,
@@ -25,6 +26,9 @@ use omatel_api::Messages1Proxy;
 use omatel_contacts::{number, AddressBook};
 use omatel_store::{BlockList, Conversation, Direction, Message, MessageState, MessageStore, Part};
 
+mod car;
+
+use crate::car::WindowSet;
 use crate::format;
 use crate::mmsconfig;
 use crate::pictures;
@@ -126,7 +130,6 @@ pub fn run() -> glib::ExitCode {
                 u
             }
         };
-        ui.window.present();
         ui.handle(cli);
         glib::ExitCode::SUCCESS
     });
@@ -224,6 +227,9 @@ pub struct Ui {
     sheet: RefCell<Option<adw::Dialog>>,
     settings: RefCell<Option<adw::PreferencesDialog>>,
     script_running: Cell<bool>,
+    script_car: Cell<bool>,
+    car: RefCell<Option<Rc<car::CarWindow>>>,
+    surfaces: Cell<WindowSet>,
     _keep: RefCell<Vec<gio::FileMonitor>>,
 }
 
@@ -255,7 +261,8 @@ impl Ui {
     fn build(app: &adw::Application) -> Rc<Ui> {
         // The list's room under its last row follows the button's size.
         let css = format!(
-            "{EXTRA_CSS}.fab-clearance {{ padding-bottom: {}px; }}\n",
+            "{EXTRA_CSS}{}.fab-clearance {{ padding-bottom: {}px; }}\n",
+            crate::car::CSS,
             FAB_SIZE + 2 * FAB_MARGIN
         );
         let monitor = omatel_theme::install(&css);
@@ -273,11 +280,11 @@ impl Ui {
         let book = AddressBook::open(omatel_contacts::default_root(), &region);
 
         let window = adw::ApplicationWindow::builder()
-            .application(app)
             .title("Messages")
             .default_width(420)
             .default_height(820)
             .build();
+        window.set_hide_on_close(true);
         let toasts = adw::ToastOverlay::new();
         let nav = adw::NavigationView::new();
         toasts.set_child(Some(&nav));
@@ -328,10 +335,14 @@ impl Ui {
             sheet: RefCell::new(None),
             settings: RefCell::new(None),
             script_running: Cell::new(false),
+            script_car: Cell::new(false),
+            car: RefCell::new(None),
+            surfaces: Cell::new(WindowSet::default()),
             _keep: RefCell::new(monitor.into_iter().collect()),
         });
         ui.build_list_page();
         ui.install_actions();
+        ui.install_app_actions();
         ui.watch_contacts();
         ui.connect_bus();
         let weak = Rc::downgrade(&ui);
@@ -343,11 +354,14 @@ impl Ui {
             }
         });
         let weak = Rc::downgrade(&ui);
-        ui.window.connect_close_request(move |_| {
+        ui.window.connect_close_request(move |w| {
             if let Some(ui) = weak.upgrade() {
                 ui.save_draft();
+                ui.surfaces.set(ui.surfaces.get().close_phone());
+                ui.consider_quit();
             }
-            glib::Propagation::Proceed
+            w.set_visible(false);
+            glib::Propagation::Stop
         });
         ui.refresh_list();
         ui
@@ -355,6 +369,25 @@ impl Ui {
 
     /// Act on a command line (the first launch or a forwarded one).
     fn handle(self: &Rc<Self>, cli: Cli) {
+        if cli.car {
+            self.script_car.set(cli.script.is_some());
+            self.open_car_window();
+            if let Some(id) = cli.conversation {
+                if self.store.conversation(id).ok().flatten().is_some() {
+                    self.car_open_thread(id);
+                } else if let Some(c) = self.car.borrow().as_ref() {
+                    c.toast("That conversation no longer exists");
+                }
+            }
+            if let Some(text) = cli.script {
+                match script::parse(&text) {
+                    Ok(steps) => self.run_script(steps),
+                    Err(e) => tracing::warn!(error = %e, "bad script"),
+                }
+            }
+            return;
+        }
+        self.present_phone();
         if let Some(id) = cli.conversation {
             if self.store.conversation(id).ok().flatten().is_some() {
                 self.open_thread(id);
@@ -422,6 +455,7 @@ impl Ui {
         if let Some(t) = self.thread.borrow().as_ref() {
             self.update_send(t);
         }
+        self.refresh_car();
     }
 
     /// Follow the agent's MmsAvailable: an older agent, or a phone with no
@@ -438,6 +472,7 @@ impl Ui {
         if self.compose.borrow().is_some() {
             self.refresh_suggestions();
         }
+        self.refresh_car();
     }
 
     fn apply_mms(&self, t: &Thread) {
@@ -577,6 +612,7 @@ impl Ui {
         if let Some(t) = thread {
             self.refresh_thread(&t);
         }
+        self.refresh_car();
     }
 
     // ---- D-Bus -------------------------------------------------------------
@@ -1864,6 +1900,7 @@ impl Ui {
             });
         }
         self.refresh_list();
+        self.refresh_car();
     }
 
     fn refresh_thread(self: &Rc<Self>, t: &Rc<Thread>) {
@@ -2948,12 +2985,22 @@ impl Ui {
                 match step {
                     Step::Wait(d) => glib::timeout_future(d).await,
                     Step::Open(n) => {
-                        let id = ui.main_list.ids.borrow().get(n).copied();
-                        match id {
-                            Some(id) => ui.open_thread(id),
-                            None => tracing::warn!(row = n, "no such row"),
+                        if ui.script_car.get() {
+                            ui.car_open_row(n);
+                        } else {
+                            let id = ui.main_list.ids.borrow().get(n).copied();
+                            match id {
+                                Some(id) => ui.open_thread(id),
+                                None => tracing::warn!(row = n, "no such row"),
+                            }
                         }
                     }
+                    Step::OpenCar => {
+                        ui.script_car.set(true);
+                        ui.open_car_window();
+                    }
+                    Step::CloseCar => ui.close_car_window(),
+                    Step::CarOpen(n) => ui.car_open_row(n),
                     Step::OpenArchived => ui.open_archived(),
                     Step::Compose => ui.open_compose(),
                     Step::Type(text) => {
@@ -2991,13 +3038,17 @@ impl Ui {
                     }
                     Step::Blocked => ui.open_blocked(),
                     Step::Back => {
-                        let dialog = ui.settings.borrow_mut().take();
-                        if ui.sheet.borrow().is_some() {
-                            ui.close_sheet();
-                        } else if let Some(d) = dialog {
-                            d.close();
+                        if ui.script_car.get() {
+                            ui.car_back();
                         } else {
-                            ui.nav.pop();
+                            let dialog = ui.settings.borrow_mut().take();
+                            if ui.sheet.borrow().is_some() {
+                                ui.close_sheet();
+                            } else if let Some(d) = dialog {
+                                d.close();
+                            } else {
+                                ui.nav.pop();
+                            }
                         }
                     }
                     Step::Menu(n) => {
@@ -3022,9 +3073,19 @@ impl Ui {
         });
     }
 
+    fn shot_window(&self) -> adw::ApplicationWindow {
+        if self.script_car.get() {
+            if let Some(c) = self.car.borrow().as_ref() {
+                return c.window.clone();
+            }
+        }
+        self.window.clone()
+    }
+
     /// Wait for the next painted frame (at most 500 ms), then render.
     async fn shot_after_paint(self: &Rc<Self>, path: PathBuf) -> anyhow::Result<()> {
-        let Some(clock) = self.window.frame_clock() else {
+        let window = self.shot_window();
+        let Some(clock) = window.frame_clock() else {
             return self.render_png(&path);
         };
         let (tx, rx) = async_channel::bounded::<anyhow::Result<()>>(2);
@@ -3038,7 +3099,7 @@ impl Ui {
                 let _ = t.try_send(ui.render_png(&p));
             }
         });
-        self.window.queue_draw();
+        window.queue_draw();
         let ui = Rc::downgrade(self);
         glib::timeout_add_local_once(Duration::from_millis(500), move || {
             if done.replace(true) {
@@ -3057,7 +3118,8 @@ impl Ui {
     }
 
     fn render_png(&self, path: &Path) -> anyhow::Result<()> {
-        let content: gtk::Widget = self.window.clone().upcast();
+        let window = self.shot_window();
+        let content: gtk::Widget = window.clone().upcast();
         let (w, h) = (content.width() as f32, content.height() as f32);
         if w <= 0.0 || h <= 0.0 {
             anyhow::bail!("window not laid out");
@@ -3067,11 +3129,11 @@ impl Ui {
         let node = snapshot
             .to_node()
             .ok_or_else(|| anyhow::anyhow!("nothing drawn"))?;
-        let renderer = match self.window.renderer() {
+        let renderer = match window.renderer() {
             Some(r) => r,
             None => {
                 let r = gtk::gsk::CairoRenderer::new();
-                r.realize_for_display(&WidgetExt::display(&self.window))?;
+                r.realize_for_display(&WidgetExt::display(&window))?;
                 r.upcast()
             }
         };

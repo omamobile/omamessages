@@ -4,12 +4,13 @@
 //! `--script "wait 1; open 0; shot /tmp/thread.png; back; quit"`.
 //!
 //! Steps: `wait SECONDS`, `open N` (the Nth conversation in the list,
-//! from 0), `open-archived`, `compose`, `type TEXT` (into the composer,
-//! or the To field on the compose page), `attach PATH` (a file for the
-//! open thread's next message), `add NUMBER` (a recipient for a group, on
-//! the compose page), `search TEXT` (empty clears), `settings`,
-//! `close-settings`, `blocked`, `back`, `menu N` (the long-press menu of
-//! row N), `close-menu`, `shot PATH` and `quit`.
+//! from 0; in `--car` scripts, the car list), `open-car`, `close-car`,
+//! `car-open N` (the Nth car conversation), `open-archived`, `compose`,
+//! `type TEXT` (into the composer, or the To field on the compose page),
+//! `attach PATH` (a file for the open thread's next message), `add NUMBER`
+//! (a recipient for a group, on the compose page), `search TEXT` (empty
+//! clears), `settings`, `close-settings`, `blocked`, `back`, `menu N` (the
+//! long-press menu of row N), `close-menu`, `shot PATH` and `quit`.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -18,6 +19,9 @@ use std::time::Duration;
 pub enum Step {
     Wait(Duration),
     Open(usize),
+    OpenCar,
+    CloseCar,
+    CarOpen(usize),
     OpenArchived,
     Compose,
     Type(String),
@@ -57,6 +61,9 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
                     .ok_or_else(|| format!("wait: needs seconds, got {arg:?}"))?,
             )),
             "open" => Step::Open(index()?),
+            "open-car" => Step::OpenCar,
+            "close-car" => Step::CloseCar,
+            "car-open" => Step::CarOpen(index()?),
             "open-archived" => Step::OpenArchived,
             "compose" => Step::Compose,
             "type" => Step::Type(arg.to_string()),
@@ -87,7 +94,7 @@ mod tests {
     #[test]
     fn parses_every_step() {
         let s = parse(
-            "wait 0.5; open 2; open-archived\ncompose; type Hello there; attach /tmp/p.png; \
+            "wait 0.5; open 2; open-car; car-open 0; close-car; open-archived\ncompose; type Hello there; attach /tmp/p.png; \
              add +12025550101; search din; search; settings; close-settings; blocked; back; menu 1; close-menu; shot /tmp/a.png; quit",
         )
         .unwrap();
@@ -96,6 +103,9 @@ mod tests {
             vec![
                 Step::Wait(Duration::from_millis(500)),
                 Step::Open(2),
+                Step::OpenCar,
+                Step::CarOpen(0),
+                Step::CloseCar,
                 Step::OpenArchived,
                 Step::Compose,
                 Step::Type("Hello there".into()),
