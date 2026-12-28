@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use omatel_store::NewIncoming;
+use omatel_store::{Direction, MessageState, NewIncoming, NewMms, NewPart};
 
 use super::*;
 
@@ -48,11 +48,28 @@ struct Calls {
 
 struct Agent(Arc<Mutex<Calls>>);
 
+/// Sending "MMS down" fails the way it does without mmsd-tng.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.omamobile.Messages1.Error")]
+enum AgentError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    MmsUnavailable(String),
+}
+
 #[zbus::interface(name = "org.omamobile.Messages1")]
 impl Agent {
-    fn send_to_conversation(&self, conversation: i64, text: String) -> i64 {
+    fn send_to_conversation(&self, conversation: i64, text: String) -> Result<i64, AgentError> {
+        let down = text == "MMS down";
         self.0.lock().unwrap().sent.push((conversation, text));
-        1
+        if down {
+            return Err(AgentError::MmsUnavailable("not running".into()));
+        }
+        Ok(1)
+    }
+    #[zbus(property)]
+    fn mms_available(&self) -> bool {
+        true
     }
     fn mark_read(&self, conversation: i64) {
         self.0.lock().unwrap().read.push(conversation);
@@ -400,6 +417,53 @@ fn the_car_window() {
     fs::remove_file(&config).unwrap();
     w.lock(false, false);
     pump_for(1200);
+
+    // A group: a picture is announced with who sent it, and replies need
+    // MMS.
+    w.clear_logs();
+    let members = [ALEX, SAM].map(|n| (n.to_string(), n.to_string()));
+    let group = ui.store.conversation_for_members(&members).unwrap();
+    ui.store
+        .insert_mms(
+            &NewMms {
+                conversation: group,
+                direction: Direction::In,
+                sender: ALEX,
+                body: "",
+                at: omatel_store::now_ms(),
+                sent_at: None,
+                state: MessageState::Received,
+                mms_path: "/mms/1",
+            },
+            &[NewPart {
+                mime: "image/png".into(),
+                file: "parts/1/a.png".into(),
+                size: 10,
+            }],
+        )
+        .unwrap();
+    pump("MMS is known", || ui.mms.get());
+    ui.car_open_thread(group);
+    assert_eq!(car.title.subtitle(), "2 people");
+    tap(&car.read_aloud);
+    pump("the picture was announced", || w.unread(group) == 0);
+    assert!(w.log("spoken").contains("(202) 555-0100: Picture"));
+    w.dictate("MMS down");
+    tap(&car.send);
+    pump("the agent has it", || !w.sent().is_empty());
+    pump_for(500);
+    assert_eq!(w.sent().len(), 1);
+    assert!(
+        !car.send.is_visible(),
+        "kept as Not sent, not offered twice"
+    );
+    ui.set_mms(false);
+    assert!(!car.voice.is_sensitive() && !car.quick[0].is_sensitive());
+    assert!(car.status.label().contains("need MMS"));
+    w.shot("18-car-group-no-mms");
+    ui.car_open_thread(sam);
+    assert!(car.voice.is_sensitive(), "one-to-one still goes as SMS");
+    ui.set_mms(true);
 
     // close-car-window turns the microphone off.
     w.clear_logs();

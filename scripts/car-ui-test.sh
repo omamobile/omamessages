@@ -2,7 +2,7 @@
 # The car window's test (src/app/car/tests.rs) at both car screen sizes, in
 # a headless Weston: opening, Read Aloud, voice replies and the lock, with
 # stand-ins for the agent, voxtype, spd-say and Hyprland. Writes
-# target/ui-shots/omamessages/1[4-7]-car-*.png. Runs in the container of
+# target/ui-shots/omamessages/1[4-8]-car-*.png. Runs in the container of
 # scripts/ui-shots.sh; --here runs it on this machine, for CI and VMs
 # that have no desktop to disturb.
 set -euo pipefail

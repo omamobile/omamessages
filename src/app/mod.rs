@@ -472,6 +472,7 @@ impl Ui {
         if self.compose.borrow().is_some() {
             self.refresh_suggestions();
         }
+        self.refresh_car();
     }
 
     fn apply_mms(&self, t: &Thread) {

@@ -17,9 +17,10 @@ use gtk::{gio, glib, pango};
 use gtk4 as gtk;
 use libadwaita as adw;
 use libadwaita::prelude::*;
+use omatel_contacts::number;
 use omatel_store::Conversation;
 
-use super::Ui;
+use super::{error_is, Ui};
 use crate::car::lock::LockProbe;
 use crate::car::session::{Draft, Phase, Reading, Session, Step, Voice, Vox};
 use crate::car::{self, TtsEngine};
@@ -113,8 +114,10 @@ impl CarWindow {
         }
     }
 
-    /// Buttons and status for what the session is doing.
-    fn update_actions(&self, service_up: bool) {
+    /// Buttons and status for what the session is doing. `cannot_reply`
+    /// says why nothing can be sent, if so.
+    fn update_actions(&self, cannot_reply: Option<&str>) {
+        let can_reply = cannot_reply.is_none();
         let session = self.session.borrow();
         let speaking = self.speech.borrow().is_some();
         let idle = *session.voice() == Voice::Idle;
@@ -128,21 +131,18 @@ impl CarWindow {
         self.hint.set_visible(idle && !speaking);
         self.quick_grid.set_visible(idle);
         for b in &self.quick {
-            b.set_sensitive(service_up);
+            b.set_sensitive(can_reply);
         }
         self.cancel.set_visible(!idle);
         self.retry.set_visible(review);
-        self.retry.set_sensitive(service_up);
+        self.retry.set_sensitive(can_reply);
         self.send.set_visible(review);
-        self.send.set_sensitive(service_up);
+        self.send.set_sensitive(can_reply);
         self.voice.set_visible(!review);
         self.voice
-            .set_sensitive(session.voice_button_enabled(service_up));
-        self.voice.set_tooltip_text(Some(if service_up {
-            "Voice Reply"
-        } else {
-            "The messages service isn't running"
-        }));
+            .set_sensitive(session.voice_button_enabled(can_reply));
+        self.voice
+            .set_tooltip_text(Some(cannot_reply.unwrap_or("Voice Reply")));
         set_action_label(&self.voice, if idle { "Voice Reply" } else { "Done" });
         if session.listening() {
             self.voice.add_css_class("suggested-action");
@@ -167,6 +167,7 @@ impl CarWindow {
             },
             Voice::Review(_) => "Not sent yet. Tap Send if the words are right.",
             Voice::Idle if speaking => "Reading aloud…",
+            Voice::Idle if notice.is_empty() => cannot_reply.unwrap_or(""),
             Voice::Idle => notice.as_str(),
         };
         self.status.set_label(status);
@@ -600,8 +601,25 @@ impl Ui {
         }
         self.refresh_car_list(&car, &shown);
         self.refresh_car_thread(&car);
-        car.update_actions(self.service.get());
+        self.car_update_actions(&car);
         car.root.set_visible_child_name("car");
+    }
+
+    fn car_update_actions(&self, car: &CarWindow) {
+        car.update_actions(self.car_cannot_reply(car.selected()));
+    }
+
+    /// Why nothing can be sent to this conversation, if so.
+    fn car_cannot_reply(&self, conv: Option<i64>) -> Option<&'static str> {
+        if !self.service.get() {
+            return Some("The messages service isn't running");
+        }
+        // A group's messages can only go as MMS.
+        let group = !self.mms.get()
+            && conv
+                .and_then(|id| self.store.conversation(id).ok().flatten())
+                .is_some_and(|c| c.numbers.len() > 1);
+        group.then_some("Group messages need MMS, which this phone doesn't have")
     }
 
     /// The conversations the car lists, the ones with new messages first.
@@ -763,8 +781,11 @@ impl Ui {
         };
         let name = self.conversation_name(&c);
         car.title.set_title(&name);
-        let number = Self::primary_number(&c);
-        let shown = omatel_contacts::number::display(&number, &self.region());
+        let shown = if c.numbers.len() > 1 {
+            format!("{} people", c.numbers.len())
+        } else {
+            number::display(&Self::primary_number(&c), &self.region())
+        };
         car.title
             .set_subtitle(if name == shown { "" } else { &shown });
         car.sender.set_label(&name);
@@ -793,7 +814,7 @@ impl Ui {
             car.drop_voice();
             car.toast("Voice reply canceled");
         }
-        car.update_actions(self.service.get());
+        self.car_update_actions(&car);
     }
 
     // ---- sending -----------------------------------------------------------
@@ -808,7 +829,7 @@ impl Ui {
         };
         car.stop_speech();
         car.set_notice("");
-        car.update_actions(self.service.get());
+        self.car_update_actions(&car);
         let text = text.to_string();
         self.car_send(&car, Draft { conv, text }, false);
     }
@@ -821,7 +842,7 @@ impl Ui {
         let draft = car.session.borrow_mut().take_draft();
         let Some(draft) = draft else { return };
         car.stop_speech();
-        car.update_actions(self.service.get());
+        self.car_update_actions(&car);
         self.car_send(&car, draft, true);
     }
 
@@ -833,8 +854,11 @@ impl Ui {
         glib::MainContext::default().spawn_local(async move {
             let hidden = car.lock.hides_messages().await;
             let Some(ui) = weak.upgrade() else { return };
+            let mut keep = dictated;
             let failed = if hidden {
                 Some("Unlock the phone to reply")
+            } else if let Some(why) = ui.car_cannot_reply(Some(message.conv)) {
+                Some(why)
             } else if let Some(proxy) = ui.proxy() {
                 match proxy
                     .send_to_conversation(message.conv, &message.text)
@@ -843,6 +867,12 @@ impl Ui {
                     Ok(id) => {
                         tracing::info!(message = id, "message handed to the service");
                         None
+                    }
+                    // In the conversation as "Not sent", for a retry on
+                    // the phone: a second Send here would be a second copy.
+                    Err(e) if error_is(&e, omatel_api::errors::MMS_UNAVAILABLE) => {
+                        keep = false;
+                        Some("Not sent: the MMS service isn't running")
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "sending failed");
@@ -853,7 +883,7 @@ impl Ui {
                 Some("The messages service isn't running")
             };
             car.toast(failed.unwrap_or("Sent"));
-            if failed.is_some() && dictated {
+            if failed.is_some() && keep {
                 car.session.borrow_mut().restore_draft(message);
             }
             if hidden {
@@ -873,7 +903,7 @@ impl Ui {
         car.set_notice("");
         if car.speech.borrow().is_some() {
             car.stop_speech();
-            car.update_actions(self.service.get());
+            self.car_update_actions(&car);
             return;
         }
         let Some(id) = car.selected() else {
@@ -896,7 +926,10 @@ impl Ui {
     }
 
     fn car_read_messages(self: &Rc<Self>, car: &Rc<CarWindow>) {
-        let reading = car.session.borrow().reading(&self.store);
+        let reading = car
+            .session
+            .borrow()
+            .reading(&self.store, |n| self.name_for(n));
         let Some(reading) = reading else { return };
         let Ok(Some(c)) = self.store.conversation(reading.conv) else {
             return;
@@ -905,7 +938,7 @@ impl Ui {
         let Some(engine) = car::detect_tts() else {
             car.toast("No text-to-speech on this phone");
             car.set_notice("Install spd-say, espeak-ng or piper to hear messages");
-            car.update_actions(self.service.get());
+            self.car_update_actions(car);
             return;
         };
         self.car_speak(car, engine, &text, Some(reading));
@@ -944,7 +977,7 @@ impl Ui {
                 car.toast("Couldn't read aloud");
             }
         }
-        car.update_actions(self.service.get());
+        self.car_update_actions(car);
     }
 
     fn car_poll_speech(self: &Rc<Self>) -> glib::ControlFlow {
@@ -972,7 +1005,7 @@ impl Ui {
                 }
             }
         }
-        car.update_actions(self.service.get());
+        self.car_update_actions(&car);
         glib::ControlFlow::Break
     }
 
@@ -990,7 +1023,7 @@ impl Ui {
         if car.session.borrow_mut().done(car.clock.elapsed()) {
             run_detached("voxtype", car::VOICE_STOP_ARGS);
         }
-        car.update_actions(self.service.get());
+        self.car_update_actions(&car);
     }
 
     fn car_start_recording(self: &Rc<Self>) {
@@ -999,8 +1032,8 @@ impl Ui {
         };
         car.stop_speech();
         car.set_notice("");
-        if self.proxy().is_none() {
-            car.toast("The messages service isn't running");
+        if let Some(why) = self.car_cannot_reply(car.selected()) {
+            car.toast(why);
         } else if car.session.borrow().can_record().is_none() {
             car.toast("Select a conversation first");
         } else if car::detect_voice().is_none() {
@@ -1030,7 +1063,7 @@ impl Ui {
                 }
             }
         }
-        car.update_actions(self.service.get());
+        self.car_update_actions(&car);
     }
 
     fn car_watch_voice(self: &Rc<Self>, car: &CarWindow) {
@@ -1077,7 +1110,7 @@ impl Ui {
                 car.set_notice("Voice dictation didn't answer. Is voxtype running?");
             }
         }
-        car.update_actions(self.service.get());
+        self.car_update_actions(car);
     }
 
     /// Say the dictated words, so they can be checked without looking.
@@ -1101,7 +1134,7 @@ impl Ui {
         car.stop_speech();
         car.drop_voice();
         car.set_notice("");
-        car.update_actions(self.service.get());
+        self.car_update_actions(&car);
     }
 }
 

@@ -10,6 +10,7 @@ use std::time::Duration;
 use omatel_store::{Direction, Message, MessageStore};
 
 use super::{bodies_for_read_aloud, SpokenLine};
+use crate::format;
 
 /// Messages loaded for Read Aloud, more when there are more unread ones.
 const PAGE: usize = 24;
@@ -142,10 +143,10 @@ impl Session {
         )
     }
 
-    /// Voice Reply needs the service; Done must always work.
-    pub fn voice_button_enabled(&self, service_up: bool) -> bool {
+    /// Voice Reply needs a way to send; Done must always work.
+    pub fn voice_button_enabled(&self, can_reply: bool) -> bool {
         match self.voice {
-            Voice::Idle => service_up,
+            Voice::Idle => can_reply,
             Voice::Recording { .. } => self.listening(),
             Voice::Review(_) => false,
         }
@@ -329,16 +330,23 @@ impl Session {
 
     /// What Read Aloud reads: every unread message not heard yet, else the
     /// latest few. None without an open conversation, or while hidden.
-    pub fn reading(&self, store: &MessageStore) -> Option<Reading> {
+    /// `name_for` names the sender of a group's message by number.
+    pub fn reading(
+        &self,
+        store: &MessageStore,
+        name_for: impl Fn(&str) -> String,
+    ) -> Option<Reading> {
         let conv = self.selected.filter(|_| !self.hidden)?;
         let msgs = load_unread(store, conv);
         let fresh = |m: &Message| unread(m) && !self.heard.contains(&m.id);
+        let spoken: Vec<String> = msgs.iter().map(|m| spoken(store, m, &name_for)).collect();
         let lines: Vec<SpokenLine<'_>> = msgs
             .iter()
-            .map(|m| SpokenLine {
+            .zip(&spoken)
+            .map(|(m, body)| SpokenLine {
                 incoming: m.direction == Direction::In,
                 unread: fresh(m),
-                body: &m.body,
+                body,
             })
             .collect();
         Some(Reading {
@@ -366,6 +374,26 @@ impl Session {
     }
 }
 
+/// A message in words: an MMS without text says what it carries, and one
+/// in a group who wrote it. Never empty, because a message that is skipped
+/// would still be marked read.
+fn spoken(store: &MessageStore, m: &Message, name_for: impl Fn(&str) -> String) -> String {
+    let mut text = m.body.trim().to_string();
+    if text.is_empty() {
+        let parts = store.parts(m.id).unwrap_or_default();
+        let mimes: Vec<&str> = parts.iter().map(|p| p.mime.as_str()).collect();
+        text = match format::parts_stand_in(&mimes) {
+            "" => "A message without text".into(),
+            what => what.into(),
+        };
+    }
+    if m.sender.is_empty() {
+        text
+    } else {
+        format!("{}: {text}", name_for(&m.sender))
+    }
+}
+
 fn unread(m: &Message) -> bool {
     m.direction == Direction::In && !m.read
 }
@@ -389,7 +417,7 @@ fn load_unread(store: &MessageStore, conv: i64) -> Vec<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omatel_store::NewIncoming;
+    use omatel_store::{MessageState, NewIncoming, NewMms, NewPart};
 
     const T0: Duration = Duration::from_secs(100);
     const SAM: i64 = 1;
@@ -623,7 +651,7 @@ mod tests {
         assert!(s.open(conv));
 
         s.set_hidden(true);
-        assert!(s.reading(&store).is_none());
+        assert!(s.reading(&store, str::to_string).is_none());
         assert!(s.can_record().is_none());
         s.recording_started(T0);
         assert!(!s.listening());
@@ -652,16 +680,62 @@ mod tests {
         }
         let mut s = unlocked();
         assert!(s.open(conv));
-        let r = s.reading(&store).unwrap();
+        let r = s.reading(&store, str::to_string).unwrap();
         assert_eq!(r.bodies.len(), 40);
         assert_eq!(r.bodies[0], "new 0");
         assert_eq!(r.unread.len(), 40);
 
         assert!(s.finished_reading(&store, &r));
         store.mark_read(conv).unwrap();
-        let again = s.reading(&store).unwrap();
+        let again = s.reading(&store, str::to_string).unwrap();
         assert!(again.unread.is_empty());
         assert_eq!(again.bodies.len(), 5);
+    }
+
+    #[test]
+    fn read_aloud_says_pictures_and_who_wrote_in_a_group() {
+        let store = MessageStore::open_in_memory().unwrap();
+        let members = ["+12025550101", "+12025550102"].map(|n| (n.to_string(), n.to_string()));
+        let conv = store.conversation_for_members(&members).unwrap();
+        let picture = [NewPart {
+            mime: "image/png".into(),
+            file: "parts/1/a.png".into(),
+            size: 10,
+        }];
+        let mms = |sender: &str, body: &str, at: i64, parts: &[NewPart]| {
+            store
+                .insert_mms(
+                    &NewMms {
+                        conversation: conv,
+                        direction: Direction::In,
+                        sender,
+                        body,
+                        at,
+                        sent_at: None,
+                        state: MessageState::Received,
+                        mms_path: &format!("/mms/{at}"),
+                    },
+                    parts,
+                )
+                .unwrap()
+                .unwrap();
+        };
+        mms("+12025550101", "Look at this", 1000, &[]);
+        mms("+12025550102", "", 2000, &picture);
+        mms("+12025550102", " ", 3000, &[]);
+        let mut s = unlocked();
+        s.open(conv);
+        let name = |n: &str| if n.ends_with('1') { "Sam" } else { "Jordan" }.to_string();
+        let r = s.reading(&store, name).unwrap();
+        assert_eq!(
+            r.bodies,
+            [
+                "Sam: Look at this",
+                "Jordan: Picture",
+                "Jordan: A message without text"
+            ]
+        );
+        assert!(s.finished_reading(&store, &r));
     }
 
     #[test]
@@ -671,10 +745,10 @@ mod tests {
         let conv = receive(&store, number, "first", 1000);
         let mut s = unlocked();
         s.open(conv);
-        let r = s.reading(&store).unwrap();
+        let r = s.reading(&store, str::to_string).unwrap();
         receive(&store, number, "second", 2000);
         assert!(!s.finished_reading(&store, &r));
-        let r = s.reading(&store).unwrap();
+        let r = s.reading(&store, str::to_string).unwrap();
         assert_eq!(r.bodies, ["second"], "the first was heard");
         assert!(s.finished_reading(&store, &r));
     }

@@ -108,7 +108,9 @@ The car window is touch-only, with no on-screen keyboard:
 
 - **It shows who wrote, not what.** Read Aloud speaks the new messages
   (`spd-say`, `espeak-ng` or `piper` when installed). They count as read
-  once they were read to the end, not when the conversation opens.
+  once they were read to the end, not when the conversation opens. A
+  picture without text is announced as "Picture", and in a group each
+  message starts with who wrote it.
 - **Voice Reply** (`voxtype` when installed) shows the dictated words and
   reads them back. Nothing is sent until you tap Send; Try Again and
   Cancel are next to it. Opening another conversation, going back or

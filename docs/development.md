@@ -38,7 +38,7 @@ bin/cross package     # pkgbuild/omamessages-<version>-1-aarch64.pkg.tar.zst
   (`src/app/car/tests.rs`) in the same container, with stand-ins for the
   agent, voxtype, spd-say and Hyprland's lock. `cargo test` skips it,
   because it needs a compositor. Run it after a change to
-  `src/app/car.rs`. It also writes `14-car-*.png` to `17-car-*.png`.
+  `src/app/car.rs`. It also writes `14-car-*.png` to `18-car-*.png`.
 - The agent, its D-Bus API and the whole chain down to the modem are
   tested in omatel. Its `scripts/ui-shots-live.sh` runs both apps, from
   checkouts next to omatel, with the agent and a scripted ModemManager.
