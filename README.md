@@ -75,9 +75,21 @@ gapplication action org.omamobile.Messages open-car-window
 gapplication action org.omamobile.Messages close-car-window
 ```
 
-The car window is touch-only: large conversation cards, read aloud
-(`spd-say`, `espeak-ng` or `piper` when installed), voice reply (`voxtype`
-when installed) and one-tap quick replies. There is no on-screen keyboard.
+The car window is touch-only, with no on-screen keyboard:
+
+- **It shows who wrote, not what.** Read Aloud speaks the new messages
+  (`spd-say`, `espeak-ng` or `piper` when installed). They count as read
+  once they were read to the end, not when the conversation opens.
+- **Voice Reply** (`voxtype` when installed) shows the dictated words and
+  reads them back. Nothing is sent until you tap Send; Try Again and
+  Cancel are next to it. Opening another conversation, going back or
+  closing the window cancels the reply.
+- **Quick replies** go out with one tap.
+- **While the phone is locked** it shows only whether there is a new
+  message, and it can't send, unless Settings > "Sender and text on the
+  lock screen" is on. The lock is read from Hyprland, logind and
+  `org.freedesktop.ScreenSaver`; if none of them answers, the phone counts
+  as unlocked.
 
 ## Where things are kept
 
