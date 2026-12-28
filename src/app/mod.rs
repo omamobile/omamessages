@@ -1400,31 +1400,6 @@ impl Ui {
         });
     }
 
-    /// Send `text` on `conv` and toast the result on `overlay` (phone or car).
-    fn send_body(self: &Rc<Self>, conv: i64, text: String, overlay: &adw::ToastOverlay) {
-        let Some(proxy) = self.proxy() else {
-            overlay.add_toast(adw::Toast::new("The messages service isn't running"));
-            return;
-        };
-        let overlay = overlay.clone();
-        let weak = Rc::downgrade(self);
-        glib::MainContext::default().spawn_local(async move {
-            let result = proxy.send_to_conversation(conv, &text).await;
-            let Some(ui) = weak.upgrade() else { return };
-            match result {
-                Ok(id) => {
-                    tracing::info!(message = id, "message handed to the service");
-                    overlay.add_toast(adw::Toast::new("Sent"));
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "sending failed");
-                    overlay.add_toast(adw::Toast::new("Couldn't send the message"));
-                }
-            }
-            ui.refresh_all();
-        });
-    }
-
     fn mark_read(self: &Rc<Self>, conv: i64) {
         match self.store.mark_read(conv) {
             Ok(0) => return,

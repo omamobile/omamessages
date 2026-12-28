@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Car display helpers: CLI/window names, 2-window lifecycle, quick replies,
-//! read-aloud (TTS) and voice-reply command selection. Pure, so it is
+//! read-aloud (TTS) and voice-reply command selection. No widgets, so it is
 //! tested without a display. Never logs a number, a name or message text.
+
+pub mod lock;
+pub mod session;
 
 use std::cmp::Ordering;
 use std::ffi::OsStr;
@@ -45,11 +48,11 @@ pub const CSS: &str = r#"
   font-weight: 600;
   padding: 8px 12px;
 }
-.car-window .car-bubble {
-  font-size: 18px;
-  padding: 12px 16px;
-  border-radius: 16px;
-}
+.car-window .car-summary { padding: 16px 24px; }
+.car-window .car-sender { font-size: 30px; font-weight: 800; }
+.car-window .car-count { font-size: 20px; font-weight: 600; }
+.car-window .car-hint { font-size: 18px; }
+.car-window .car-draft { font-size: 24px; font-weight: 600; }
 .car-window .unread-badge {
   min-width: 28px;
   min-height: 28px;
@@ -132,6 +135,24 @@ pub fn cmp_car_list(unread_a: i64, last_a: i64, unread_b: i64, last_b: i64) -> O
     }
 }
 
+/// The number of new messages, which the car shows instead of their text.
+pub fn unread_label(n: i64) -> String {
+    match n {
+        ..=0 => "No new messages".into(),
+        1 => "1 new message".into(),
+        n => format!("{n} new messages"),
+    }
+}
+
+/// All the car shows of the messages while the phone is locked.
+pub fn locked_title(any_unread: bool) -> &'static str {
+    if any_unread {
+        "New message"
+    } else {
+        "No new messages"
+    }
+}
+
 /// A line the car thread might read aloud. Body is borrowed; callers
 /// must not log it.
 #[derive(Debug, Clone, Copy)]
@@ -163,7 +184,12 @@ pub fn bodies_for_read_aloud<'a>(lines: &[SpokenLine<'a>]) -> Vec<&'a str> {
 }
 
 /// Spoken script for TTS. `name` is the conversation's display name.
-pub fn read_aloud_text(name: &str, bodies: &[&str]) -> String {
+pub fn read_aloud_text<S: AsRef<str>>(name: &str, bodies: &[S]) -> String {
+    let bodies: Vec<&str> = bodies
+        .iter()
+        .map(|b| b.as_ref().trim())
+        .filter(|b| !b.is_empty())
+        .collect();
     if bodies.is_empty() {
         return format!("No messages to read in the conversation with {name}.");
     }
@@ -182,6 +208,11 @@ pub fn read_aloud_text(name: &str, bodies: &[&str]) -> String {
         }
     }
     s
+}
+
+/// The dictated reply, read back before the driver taps Send.
+pub fn read_back_text(name: &str, text: &str) -> String {
+    format!("Your reply to {name}: {text}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,12 +257,12 @@ pub fn pick_tts(
     None
 }
 
-/// How to spawn the engine so the spoken text is not written to the shell.
+/// How to run the engine. The text goes to its stdin, never into the
+/// arguments, which every process on the phone can read.
 pub struct TtsSpawn {
     pub program: String,
     pub args: Vec<String>,
-    /// When set, the text is written to the child's stdin (preferred).
-    pub stdin_text: Option<String>,
+    pub stdin_text: String,
 }
 
 pub fn tts_spawn(
@@ -240,70 +271,121 @@ pub fn tts_spawn(
     piper_model: Option<&str>,
     player: Option<&str>,
 ) -> TtsSpawn {
-    match engine {
-        TtsEngine::SpdSay => TtsSpawn {
-            program: "spd-say".into(),
-            args: vec!["--wait".into(), "--".into(), text.into()],
-            stdin_text: None,
-        },
-        TtsEngine::EspeakNg => TtsSpawn {
-            program: "espeak-ng".into(),
-            args: Vec::new(),
-            stdin_text: Some(text.into()),
-        },
-        TtsEngine::Espeak => TtsSpawn {
-            program: "espeak".into(),
-            args: Vec::new(),
-            stdin_text: Some(text.into()),
-        },
+    let (args, stdin_text) = match engine {
+        TtsEngine::SpdSay => (
+            vec!["--pipe-mode".into(), "--wait".into()],
+            spd_say_lines(text),
+        ),
+        TtsEngine::EspeakNg | TtsEngine::Espeak => (Vec::new(), text.into()),
         TtsEngine::Piper => {
-            let model = piper_model.unwrap_or("");
-            let player = player.unwrap_or("aplay");
-            TtsSpawn {
+            return TtsSpawn {
                 program: "sh".into(),
                 args: vec![
                     "-c".into(),
-                    "piper --model \"$1\" --output_file \"$2\" && \"$3\" \"$2\"".into(),
+                    // exec, so that stopping this process stops the player.
+                    "piper --model \"$1\" --output_file \"$2\" && exec \"$3\" \"$2\"".into(),
                     "omamessages-piper".into(),
-                    model.into(),
+                    piper_model.unwrap_or("").into(),
                     piper_wav_path().display().to_string(),
-                    player.into(),
+                    player.unwrap_or("aplay").into(),
                 ],
-                stdin_text: Some(text.into()),
-            }
+                stdin_text: text.into(),
+            };
         }
+    };
+    TtsSpawn {
+        program: engine.program().into(),
+        args,
+        stdin_text,
     }
 }
 
-fn piper_wav_path() -> PathBuf {
+/// `spd-say --pipe-mode` speaks its input line by line, cuts lines at
+/// 16 KiB, and runs a line that starts with `!-!` as a Speech Dispatcher
+/// command. A message must not be able to do that.
+fn spd_say_lines(text: &str) -> String {
+    const MAX: usize = 8000;
+    let mut out = String::new();
+    let mut line = String::new();
+    let mut flush = |line: &mut String| {
+        if line.starts_with("!-!") {
+            out.push(' ');
+        }
+        out.push_str(line);
+        out.push('\n');
+        line.clear();
+    };
+    for word in text.split(|c: char| c.is_whitespace() || c.is_control()) {
+        if word.is_empty() {
+            continue;
+        }
+        if !line.is_empty() {
+            if line.len() + 1 + word.len() > MAX {
+                flush(&mut line);
+            } else {
+                line.push(' ');
+            }
+        }
+        for c in word.chars() {
+            if line.len() + c.len_utf8() > MAX {
+                flush(&mut line);
+            }
+            line.push(c);
+        }
+    }
+    if !line.is_empty() {
+        flush(&mut line);
+    }
+    out
+}
+
+/// What else has to run to silence the engine once its process is gone.
+/// Speech Dispatcher's daemon speaks on after `spd-say` dies, and
+/// `--cancel` also drops the lines it has queued.
+pub fn tts_cancel(engine: TtsEngine) -> Option<(&'static str, &'static [&'static str])> {
+    match engine {
+        TtsEngine::SpdSay => Some(("spd-say", &["--cancel"])),
+        TtsEngine::EspeakNg | TtsEngine::Espeak | TtsEngine::Piper => None,
+    }
+}
+
+/// Piper's speech, removed once it was played or stopped.
+pub fn piper_wav_path() -> PathBuf {
+    runtime_dir().join("omamessages-car.wav")
+}
+
+fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("omamessages-car.wav")
 }
 
 pub fn pick_voice(bins: &[&str]) -> Option<&'static str> {
     bins.contains(&"voxtype").then_some("voxtype")
 }
 
+/// The path has to be in the same argument: `--file` alone means
+/// voxtype's own configured file.
 pub fn voice_start_args(output: &Path) -> Vec<String> {
     vec![
         "record".into(),
         "start".into(),
-        "--output-file".into(),
-        output.display().to_string(),
+        "--no-osd".into(),
+        format!("--file={}", output.display()),
     ]
 }
 
-pub fn voice_stop_args() -> Vec<String> {
-    vec!["record".into(), "stop".into()]
-}
+pub const VOICE_STOP_ARGS: &[&str] = &["record", "stop"];
+/// Drops the recording, or the transcription under way, without output.
+pub const VOICE_CANCEL_ARGS: &[&str] = &["record", "cancel"];
 
 pub fn voice_output_path() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("omamessages-car-voice.txt")
+    runtime_dir().join("omamessages-car-voice.txt")
+}
+
+/// The file in which voxtype's daemon says what it is doing.
+pub fn voice_state_path() -> PathBuf {
+    runtime_dir().join("voxtype/state")
 }
 
 /// Names of the well-known binaries that are executable on PATH.
@@ -526,7 +608,7 @@ mod tests {
     #[test]
     fn read_aloud_text_skips_empty_and_punctuates() {
         assert_eq!(
-            read_aloud_text("Sam Rivera", &[]),
+            read_aloud_text::<&str>("Sam Rivera", &[]),
             "No messages to read in the conversation with Sam Rivera."
         );
         assert_eq!(
@@ -536,6 +618,10 @@ mod tests {
         assert_eq!(
             read_aloud_text("Sam Rivera", &["Hi!", "All good."]),
             "Messages from Sam Rivera. Hi! All good."
+        );
+        assert_eq!(
+            read_aloud_text("Sam Rivera", &["", "Hi!", " "]),
+            "Message from Sam Rivera. Hi!"
         );
     }
 
@@ -559,42 +645,84 @@ mod tests {
     }
 
     #[test]
-    fn tts_spawn_puts_espeak_text_on_stdin() {
-        let s = tts_spawn(TtsEngine::EspeakNg, "hello there", None, None);
-        assert_eq!(s.program, "espeak-ng");
-        assert!(s.args.is_empty());
-        assert_eq!(s.stdin_text.as_deref(), Some("hello there"));
-        let s = tts_spawn(TtsEngine::SpdSay, "hello there", None, None);
+    fn no_engine_gets_the_text_as_an_argument() {
+        for engine in [
+            TtsEngine::SpdSay,
+            TtsEngine::EspeakNg,
+            TtsEngine::Espeak,
+            TtsEngine::Piper,
+        ] {
+            let s = tts_spawn(engine, "hello there", Some("/voice.onnx"), Some("aplay"));
+            assert_eq!(s.stdin_text.trim_end(), "hello there", "{engine:?}");
+            assert!(!s.args.iter().any(|a| a.contains("hello")), "{engine:?}");
+        }
+        let s = tts_spawn(TtsEngine::SpdSay, "hello", None, None);
         assert_eq!(s.program, "spd-say");
-        assert!(s.args.contains(&"hello there".into()));
+        assert_eq!(s.args, ["--pipe-mode", "--wait"]);
         let s = tts_spawn(
             TtsEngine::Piper,
-            "hello there",
-            Some("/usr/share/voice.onnx"),
+            "hello",
+            Some("/voice.onnx"),
             Some("aplay"),
         );
         assert_eq!(s.program, "sh");
-        assert!(s.args.iter().any(|a| a.contains("piper")));
-        assert!(s.args.contains(&"/usr/share/voice.onnx".into()));
-        assert_eq!(s.stdin_text.as_deref(), Some("hello there"));
-        assert!(!s.args.iter().any(|a| a.contains("hello there")));
+        assert!(s.args.contains(&"/voice.onnx".into()));
     }
 
     #[test]
-    fn voice_reply_is_voxtype_when_present() {
+    fn a_message_cannot_run_speech_dispatcher_commands() {
+        assert_eq!(
+            spd_say_lines("Message from Sam.\n!-!SET self RATE 100\r\nbye\0"),
+            "Message from Sam. !-!SET self RATE 100 bye\n"
+        );
+        assert_eq!(spd_say_lines("!-!STOP all"), " !-!STOP all\n");
+        assert_eq!(spd_say_lines(" \n "), "");
+
+        let long = format!("{} !-!STOP {}", "a".repeat(7999), "é".repeat(9000));
+        let lines = spd_say_lines(&long);
+        assert!(lines.lines().count() > 2);
+        for l in lines.lines() {
+            assert!(l.len() < 16_384);
+            assert!(!l.starts_with("!-!"));
+        }
+        let letters = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+        assert_eq!(letters(&lines), letters(&long));
+    }
+
+    #[test]
+    fn stopping_speech_dispatcher_cancels_its_queue() {
+        assert_eq!(
+            tts_cancel(TtsEngine::SpdSay),
+            Some(("spd-say", &["--cancel"][..]))
+        );
+        assert_eq!(tts_cancel(TtsEngine::EspeakNg), None);
+    }
+
+    #[test]
+    fn voice_reply_uses_voxtypes_file_output() {
         assert_eq!(pick_voice(&["voxtype", "espeak-ng"]), Some("voxtype"));
         assert_eq!(pick_voice(&["espeak-ng"]), None);
-        let out = PathBuf::from("/tmp/omamessages-car-voice.txt");
         assert_eq!(
-            voice_start_args(&out),
+            voice_start_args(Path::new("/run/user/1000/voice.txt")),
             [
                 "record",
                 "start",
-                "--output-file",
-                "/tmp/omamessages-car-voice.txt"
+                "--no-osd",
+                "--file=/run/user/1000/voice.txt"
             ]
         );
-        assert_eq!(voice_stop_args(), ["record", "stop"]);
+        assert_eq!(VOICE_STOP_ARGS, ["record", "stop"]);
+        assert_eq!(VOICE_CANCEL_ARGS, ["record", "cancel"]);
+        assert!(voice_state_path().ends_with("voxtype/state"));
+    }
+
+    #[test]
+    fn labels_count_messages_without_quoting_them() {
+        assert_eq!(unread_label(0), "No new messages");
+        assert_eq!(unread_label(1), "1 new message");
+        assert_eq!(unread_label(3), "3 new messages");
+        assert_eq!(locked_title(true), "New message");
+        assert_eq!(locked_title(false), "No new messages");
     }
 
     #[test]
